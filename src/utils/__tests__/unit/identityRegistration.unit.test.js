@@ -271,7 +271,10 @@ test('a first payment writes its refreshed plan and signed receipt once before i
   const review = await build();
   mockEvents = [];
   await approveCommitment(review.jobId, review.approvalToken, createRegistrationContext());
-  expect(mockEvents).toEqual(['saved:commitment_signed', 'broadcast:commitment', 'saved:commitment_broadcast']);
+  // The second save keeps the durable first broadcast time before the network call.
+  expect(mockEvents).toEqual([
+    'saved:commitment_signed', 'saved:commitment_signed', 'broadcast:commitment', 'saved:commitment_broadcast',
+  ]);
   expect(mockValidate).toHaveBeenCalledTimes(1);
   expect(mockValidate).toHaveBeenCalledWith(mockJobs[review.jobId].commitment.prepared, 'commit-signed', mockAddress);
   expect(mockRaw).not.toHaveBeenCalled();
@@ -582,7 +585,7 @@ test.each(['first submission', 'retry'])('registration %s batches the tip block 
   expect(mockRequestMany).toHaveBeenCalledTimes(1);
   const requests = mockRequestMany.mock.calls[0][0];
   expect(requests.map(request => request.cmd)).toEqual(['getblock', ...inputs.map(() => 'gettxout')]);
-  expect(requests[0].getParams()).toEqual(['100', 1]);
+  expect(requests[0].getParams()).toEqual(['100', true]);
   expect(requests.slice(1).map(request => request.getParams()))
     .toEqual(inputs.map(input => [input.txid, input.vout, true]));
   expect(mockGetTxOut).toHaveBeenCalledTimes(expectedChecks);
@@ -1370,17 +1373,26 @@ test('a paid commitment requires the matching loss-warning classification before
   expect(mockJobs).toEqual({});
 });
 
-test('an unsigned registration after a paid commitment remains deletable but a signed reveal does not', async () => {
+// PR 266 review R7 option 2: a signed reveal is deletable after a warning.
+// A stale confirmation (the kind the user saw) is still refused.
+test('an unsigned registration after a paid commitment is a commitment deletion, and a signed reveal a registration deletion', async () => {
   const context = createRegistrationContext();
   let review = await build();
   await approveCommitment(review.jobId, review.approvalToken, context);
   confirm(mockCommitTxid);
   review = await prepareRegistration({jobId: review.jobId}, context);
   expect(review.deletionKind).toBe('commitment');
+  expect(review.registrationCanStillConfirm).toBe(false);
   review = await approveRegistration(review.jobId, review.approvalToken, context);
-  expect(review.deletionKind).toBeNull();
+  expect(review.deletionKind).toBe('registration');
+  expect(review.registrationCanStillConfirm).toBe(true);
+  expect(review.registrationExpiryHeight).toBe(mockJobs[review.jobId].registration.prepared.snapshot.expiryHeight);
+  expect(review.registrationExpiryHeight).toBeGreaterThan(0);
   await expect(deleteRegistration(review.jobId, 'commitment', context)).rejects.toMatchObject({code: 'REGISTRATION_CHANGED'});
   expect(mockRemoveJob).not.toHaveBeenCalled();
+  await deleteRegistration(review.jobId, 'registration', context);
+  expect(mockRemoveJob).toHaveBeenCalledTimes(1);
+  expect(mockJobs).toEqual({});
 });
 
 test('manual deletion of a confirmed unlinked receipt verifies confirmation without changing identities', async () => {

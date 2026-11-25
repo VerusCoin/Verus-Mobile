@@ -113,6 +113,7 @@ describe('planned VRPC refresh reads', () => {
     expect(requestMany).toHaveBeenCalledTimes(1);
     const requests = requestMany.mock.calls[0][0];
     expect(requests.map(request => request.cmd)).toEqual([
+      // A balance is getaddressbalance alone, as upstream (PR 266 review R13).
       'getaddressbalance', 'getaddressbalance',
       'getaddressdeltas', 'getinfo', 'getaddressmempool',
       'getaddressdeltas', 'getaddressmempool',
@@ -122,7 +123,7 @@ describe('planned VRPC refresh reads', () => {
       [{addresses: ['first'], friendlynames: true, verbosity: 1}],
       [{addresses: ['second'], friendlynames: true, verbosity: 1}],
     ]);
-    expect((await balance).body.total).toBe('2');
+    expect((await balance).body).toEqual({confirmed: '2', pending: '0', total: '2'});
     expect((await transactions).body.map(delta => [delta.txid, delta.amount])).toEqual([
       ['pending', '3'], ['confirmed', '7'],
     ]);
@@ -261,7 +262,6 @@ describe('standalone VRPC transaction reads', () => {
     expect(body.map(({txid, amount, detail, mempool}) => ({txid, amount, detail, mempool})))
       .toEqual([
         {txid: 'change', amount: '-2', detail: 'last', mempool: true},
-        {txid: 'shared', amount: '2', detail: 'pending', mempool: true},
         {txid: 'shared', amount: '1', detail: 'confirmed', mempool: undefined},
       ]);
   });

@@ -7,6 +7,11 @@ import {
 } from '../../../../../utils/constants/storeType';
 import {modifyServiceStoredDataForUser} from '../services';
 import {
+  createHeightReadGate,
+  ownBroadcastEpoch,
+  readChainHeight,
+} from '../../../../../utils/ledger/heightReadGate';
+import {
   registrationCommitmentFee,
   registrationDeletionKind,
 } from '../../../../../utils/identityRegistration/deletion';
@@ -118,6 +123,9 @@ export const summarizeRegistrationJob = job => ({
   updatedAt: publicTimestamp(job.updatedAt),
   commitmentTxid: publicString(job.commitment?.txid),
   registrationTxid: publicString(job.registration?.txid),
+  registrationProblem: ['insufficient_funds', 'name_taken'].includes(job.registrationProblem) ? job.registrationProblem : undefined,
+  readyCelebrated: job.readyCelebrated === true,
+  readyDismissed: job.readyDismissed === true,
 });
 
 const publishCollection = (jobs, context) => {
@@ -344,6 +352,25 @@ export const updateRegistrationJob = (jobId, update, requestContext) =>
     typeof update === 'function' ? update(previous) : {...previous, ...update},
   requestContext, false);
 
+// Presentation metadata contains no approval or payment state. Keep it in the
+// encrypted job so Home and the tab survive reload without publishing errors.
+export const updateRegistrationUiState = (jobId, patch, requestContext, expectedRevision) =>
+  updateRegistrationJob(jobId, previous => {
+    // A passive funds read must not replace a newer stage or name-taken notice.
+    if (expectedRevision != null && previous.revision !== expectedRevision) {
+      const error = new Error('Identity registration changed. Please review its latest state.');
+      error.code = 'REGISTRATION_CHANGED';
+      throw error;
+    }
+    return {...previous,
+    ...(Object.prototype.hasOwnProperty.call(patch, 'registrationProblem') ? {
+      registrationProblem: ['insufficient_funds', 'name_taken'].includes(patch.registrationProblem) ? patch.registrationProblem : null,
+    } : {}),
+    ...(patch.readyCelebrated === true ? {readyCelebrated: true} : {}),
+    ...(patch.readyDismissed === true ? {readyDismissed: true} : {}),
+    };
+  }, requestContext);
+
 // Recovery for an unreadable collection must not decode its receipts. Remove
 // only registration data through the same queue used by all service writers.
 export const clearRegistrationJobs = async requestContext => {
@@ -414,6 +441,12 @@ export const removeRegistrationJob = async (jobId, expectedRevision, requestCont
 
 const reconciliationInFlight = new Set();
 const reconciliationChecks = new Map();
+// The funds check of a waiting registration (a quote and the payer balance)
+// runs again only when the block height rose, after an own transaction on its
+// system, or when the job's status changed (PR 266 review F14). The payer
+// balance is confirmed-only and the quote changes only with a block. The
+// reconciliation above it and the checks before a payment are unchanged.
+const fundsCheckGate = createHeightReadGate();
 
 // Foreground wallet/service refresh owns polling. No background timer or signing
 // permission survives a screen, account switch, or app termination.
@@ -442,6 +475,14 @@ export const refreshRegistrationJobs = async requestContext => {
       (reconciliationChecks.get(`${scopeKey}:${a.id}`)?.nextCheck || 0) -
       (reconciliationChecks.get(`${scopeKey}:${b.id}`)?.nextCheck || 0));
 
+    // One getinfo per system and refresh, only for a job that reaches the
+    // funds check.
+    const heights = {};
+    const heightOf = systemId => {
+      if (!(systemId in heights)) heights[systemId] = readChainHeight(systemId).then(read => read.height);
+      return heights[systemId];
+    };
+
     // Resolve at runtime because the orchestration layer also uses job storage.
     // Keep each refresh bounded when a profile contains many pending names.
     for (const job of candidates.slice(0, 4)) {
@@ -449,12 +490,33 @@ export const refreshRegistrationJobs = async requestContext => {
       const checkKey = `${scopeKey}:${job.id}`;
 
       try {
-        const {reconcileRegistration} = require('../../../../../utils/identityRegistration/registration');
+        const {reconcileRegistration, getRegistrationEstimate} = require('../../../../../utils/identityRegistration/registration');
         const review = await reconcileRegistration(job.id, {
           ...context,
           registrationBackground: true,
         });
         assertRegistrationSession(context);
+        if (['commitment_confirmed', 'registration_prepared', 'registration_expired'].includes(review?.status)) {
+          const saved = await getRegistrationJob(job.id, context);
+          const fundsKey = `${checkKey}:${saved.status}`;
+          const epoch = ownBroadcastEpoch(job.systemId);
+          const waiting = saved.status === review.status && saved.registrationProblem !== 'name_taken';
+          const height = waiting ? await heightOf(job.systemId) : null;
+          assertRegistrationSession(context);
+          if (waiting && fundsCheckGate.isDue(fundsKey, job.systemId, height)) {
+            const {checkRegistrationFunds} = require('../../../../../utils/identityRegistration/funding');
+            const estimate = await getRegistrationEstimate(job.id, context);
+            const funds = await checkRegistrationFunds(estimate, store.getState().coins.activeCoinsForUser || [], context);
+            assertRegistrationSession(context);
+            if (['short', 'enough'].includes(funds.status)) {
+              const registrationProblem = funds.status === 'short' ? 'insufficient_funds' : null;
+              if ((saved.registrationProblem || null) !== registrationProblem) {
+                await updateRegistrationUiState(job.id, {registrationProblem}, context, saved.revision);
+              }
+              fundsCheckGate.note(fundsKey, job.systemId, height, epoch);
+            }
+          }
+        }
         reconciliationChecks.set(checkKey, {
           nextCheck: Date.now() + (['complete', 'registered'].includes(review?.status) ? 60000 : 15000),
           failures: 0,
@@ -483,5 +545,6 @@ export const refreshRegistrationJobs = async requestContext => {
     for (const key of reconciliationChecks.keys()) {
       if (!key.startsWith(`${scopeKey}:`)) reconciliationChecks.delete(key);
     }
+    fundsCheckGate.retain(key => key.startsWith(`${scopeKey}:`));
   }
 };

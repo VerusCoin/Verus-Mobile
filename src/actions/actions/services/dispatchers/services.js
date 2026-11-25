@@ -133,6 +133,28 @@ export const modifyServiceStoredDataForUser = async (
   });
 };
 
+// Change one entry with a password the caller read while the account was
+// signed in. The read-modify-write runs on the stored record inside the queue,
+// so it never uses stale Redux data, and it also completes when the account
+// signs out meanwhile. Redux gets the result while that account is active.
+export const modifyServiceEntryWithPasswordForUser = (
+  service,
+  accountHash,
+  password,
+  update,
+) =>
+  queueServiceStorageWrite(async () => {
+    const stored = {...(await loadServiceStoredDataForUser(accountHash))};
+    const nextData = update(decryptServiceData(stored[service], password, service));
+    stored[service] = await encryptkey(password, JSON.stringify(nextData));
+    await storeServiceStoredDataForUser(stored, accountHash);
+    const sessionScope = captureSessionScope(store.getState());
+    if (sessionScope.accountHash === accountHash) {
+      store.dispatch(scopeSessionAction(setServiceStored(stored), sessionScope));
+    }
+    return nextData;
+  });
+
 export const resetServicesStoredEncryptionForUser = async (
   accountHash,
   oldPwd
