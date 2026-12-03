@@ -44,12 +44,16 @@ const grant = (
   appID = 'notes',
   delegateID = 'desktop',
   grantID = 'grant',
-  signingSystemID = 'chain',
+  delegateSystemID = 'chain',
+  delegatorSystemID,
 ) => ({
   record: {
-    data: {grantID, signingSystemID},
-    getSystemID(rootSystemID) {
-      return this.data.signingSystemID ?? rootSystemID;
+    data: {grantID, delegateSystemID, delegatorSystemID},
+    getDelegateSystemID(rootSystemID) {
+      return this.data.delegateSystemID ?? rootSystemID;
+    },
+    getDelegatorSystemID(rootSystemID) {
+      return this.data.delegatorSystemID ?? this.getDelegateSystemID(rootSystemID);
     },
   },
   identities: {appID, delegateID},
@@ -161,7 +165,7 @@ test('keeps the same app address on different systems in separate groups', async
 
 test('groups an omitted grant system under the trusted network root', async () => {
   const connection = grant();
-  delete connection.record.data.signingSystemID;
+  delete connection.record.data.delegateSystemID;
   mockLoadCredentials.mockResolvedValue({
     ...view([connection]),
     rootSystemID: 'test-root',
@@ -175,6 +179,34 @@ test('groups an omitted grant system under the trusted network root', async () =
       systemID: 'test-root',
       instances: [expect.objectContaining({key: 'test-root:desktop'})],
     }),
+  ]);
+});
+
+test('one app groups same-address delegates from different systems and resolves each name on its own system', async () => {
+  const remoteUser = {...bob, systemID: 'other-chain'};
+  mockLoadCredentials.mockImplementation(async user =>
+    view([grant('notes', 'desktop', user.identityID, user.systemID, 'app-chain')]),
+  );
+  mockNames.mockImplementation(async (systemID, _, addresses, {names}) => {
+    for (const address of addresses) names[address] = `${address}.${systemID}@`;
+  });
+
+  const {apps, errors} = await loadConnectedApps([alice, remoteUser], context);
+
+  expect(errors).toEqual([]);
+  expect(apps).toHaveLength(1);
+  expect(apps[0]).toMatchObject({
+    key: 'app-chain:notes',
+    title: 'notes.app-chain@',
+    instances: [
+      {key: 'chain:desktop', title: 'desktop.chain@', users: [alice]},
+      {key: 'other-chain:desktop', title: 'desktop.other-chain@', users: [remoteUser]},
+    ],
+  });
+  expect(mockNames.mock.calls.map(([systemID, , addresses]) => [systemID, addresses])).toEqual([
+    ['app-chain', ['notes']],
+    ['chain', ['desktop']],
+    ['other-chain', ['desktop']],
   ]);
 });
 
@@ -215,8 +247,8 @@ test('storage removal carries every owner across apps while delegates keep their
 });
 
 test.each([
-  {appId: 'notes', systemId: 'chain', grantID: 'old-grant'},
-  {targets: {appID: 'notes', delegateID: 'desktop', grantIDs: ['old-grant']}},
+  {appId: 'notes', appSystemId: 'chain', systemId: 'chain', grantID: 'old-grant'},
+  {targets: {appID: 'notes', appSystemID: 'chain', delegateID: 'desktop', grantIDs: ['old-grant']}},
 ])(
   'keeps storage under its app after revocation using display-only journal context',
   async saved => {
@@ -224,7 +256,7 @@ test.each([
       {...storage('notes', 'storage', 'old-grant'), appID: undefined},
     ]);
     mockLoadJobs.mockResolvedValue({
-      saved: {network: context.network, selectedIdentity: alice, ...saved},
+      saved: {network: context.network, selectedIdentity: alice, systemId: 'chain', ...saved},
     });
 
     const result = await loadConnectedApps([alice], context);
@@ -250,7 +282,7 @@ test('retains an orphaned foreign-system storage association using its user and 
     saved: {
       network: context.network,
       selectedIdentity: alice,
-      appId: 'notes',
+      appId: 'notes', appSystemId: 'chain',
       systemId: 'chain',
       grantID: 'grant',
     },
@@ -272,7 +304,7 @@ test('historical grants alone never recreate an app or a delegate', async () => 
     saved: {
       network: context.network,
       selectedIdentity: alice,
-      appId: 'notes',
+      appId: 'notes', appSystemId: 'chain',
       delegateId: 'desktop',
       grantID: 'old-grant',
       storageBindings: [{storageID: 'storage'}],
@@ -286,6 +318,95 @@ test('historical grants alone never recreate an app or a delegate', async () => 
   });
 });
 
+test('partially completed remote storage stays manageable by the chain-qualified local owner', async () => {
+  const storageSystemID = 'storage-chain';
+  const remoteStorage = {
+    ...localStorage,
+    systemID: storageSystemID,
+    userIdentityIDs: ['chain:alice'],
+  };
+  const unrelated = {...alice, systemID: storageSystemID};
+  mockLoadJobs.mockResolvedValue({
+    partial: {
+      network: context.network,
+      selectedIdentity: alice,
+      appId: 'notes',
+      appSystemId: 'app-chain',
+      systemId: 'chain',
+      storageBindings: [{storageID: 'storage', storageSystemID}],
+    },
+  });
+  const {apps, errors} = await loadConnectedApps([alice, unrelated, remoteStorage], context);
+
+  expect(errors).toEqual([]);
+  expect(apps).toHaveLength(1);
+  expect(apps[0]).toMatchObject({
+    key: 'app-chain:notes',
+    instances: [],
+    storage: [{
+      key: 'storage-chain:storage',
+      hasCredentials: false,
+      users: [alice],
+      status: STORAGE_ACCESS_STATE.SHARED,
+    }],
+  });
+});
+
+test.each([
+  ['confirmed storage only', true, true, undefined, 'chain:alice', true],
+  ['unconfirmed storage', true, false, undefined, 'chain:alice', false],
+  ['different storage update', false, true, undefined, 'chain:alice', false],
+  ['grant signed and unconfirmed', true, true, 'prepared', 'chain:alice', true],
+  ['grant already confirmed', true, true, 'confirmed', 'chain:alice', false],
+  ['different registry owner', true, true, undefined, 'elsewhere:alice', false],
+])('an unlinked user can manage a partial setup only for its confirmed storage change (%s)', async (
+  _label, matchingUpdate, confirmed, grantStatus, owner, actionable,
+) => {
+  const storageSystemID = 'storage-chain';
+  mockLoadJobs.mockResolvedValue({
+    partial: {
+      id: 'partial',
+      network: context.network,
+      selectedIdentity: alice,
+      appId: 'notes',
+      appSystemId: 'app-chain',
+      systemId: 'chain',
+      storageBindings: [{storageID: 'storage', storageSystemID}],
+      transactions: {
+        [`storage-${storageSystemID}`]: {txid: 'storage-tx'},
+        ...(grantStatus ? {grant: {txid: 'grant-tx'}} : {}),
+      },
+      grantConfirmed: grantStatus === 'confirmed',
+      authorizationPlan: {
+        foreignStorageUpdates: [{
+          systemID: storageSystemID,
+          updates: [{identityID: matchingUpdate ? 'storage' : 'other-storage'}],
+        }],
+      },
+      managedStorageSystems: confirmed ? [storageSystemID] : [],
+    },
+  });
+  const result = await loadConnectedApps([{
+    ...localStorage, systemID: storageSystemID, userIdentityIDs: [owner],
+  }], context);
+
+  if (actionable) {
+    expect(result.apps[0]).toMatchObject({
+      key: 'app-chain:notes',
+      instances: [],
+      storage: [{
+        key: 'storage-chain:storage',
+        users: [{identityID: alice.identityID, systemID: alice.systemID}],
+        partialAuthorizationJobIds: ['partial'],
+      }],
+    });
+  } else {
+    expect(result.apps).toEqual([]);
+    expect(result.unassignedStorage[0].users).toEqual([]);
+  }
+  expect(mockLoadCredentials).not.toHaveBeenCalled();
+});
+
 test.each([
   {storageBindings: [{storageID: 'storage'}]},
   {targets: {storage: [{storageID: 'storage', storageSystemID: 'chain'}]}},
@@ -296,7 +417,7 @@ test.each([
       saved: {
         network: context.network,
         selectedIdentity: alice,
-        appId: 'notes',
+        appId: 'notes', appSystemId: 'chain',
         systemId: 'chain',
         delegateId: 'desktop',
         grantID: 'old-grant',
@@ -345,7 +466,7 @@ test.each([
       saved: {
         network: context.network,
         selectedIdentity: alice,
-        appId: 'notes',
+        appId: 'notes', appSystemId: 'chain',
         systemId: 'chain',
         grantID: 'old-grant',
         storageBindings: [{storageID: 'storage'}],
@@ -368,14 +489,14 @@ test('retained shared storage preserves each known app and all affected users', 
     one: {
       network: context.network,
       selectedIdentity: alice,
-      appId: 'notes',
+      appId: 'notes', appSystemId: 'chain',
       systemId: 'chain',
       storageBindings: [{storageID: 'storage'}],
     },
     two: {
       network: context.network,
       selectedIdentity: bob,
-      appId: 'calendar',
+      appId: 'calendar', appSystemId: 'chain',
       systemId: 'chain',
       storageBindings: [{storageID: 'storage'}],
     },
@@ -404,7 +525,7 @@ test('does not describe retained app approvals as absent when the user records c
     saved: {
       network: context.network,
       selectedIdentity: alice,
-      appId: 'notes',
+      appId: 'notes', appSystemId: 'chain',
       systemId: 'chain',
       storageBindings: [{storageID: 'storage'}],
     },
@@ -425,7 +546,7 @@ test.each([false, true])(
       saved: {
         network: context.network,
         selectedIdentity: alice,
-        appId: 'notes',
+        appId: 'notes', appSystemId: 'chain',
         systemId: 'chain',
         storageBindings: [{storageID: 'storage'}],
       },
@@ -498,8 +619,10 @@ test('retains the app association for each user in a grouped instance revocation
     saved: {
       network: context.network,
       selectedIdentity: alice,
+      systemId: 'chain',
       targets: {
         appID: 'notes',
+        appSystemID: 'chain',
         delegateID: 'desktop',
         grantIDs: ['grant'],
         users: [alice, bob],
@@ -528,7 +651,7 @@ test.each([
       saved: {
         network: context.network,
         selectedIdentity: alice,
-        appId: 'notes',
+        appId: 'notes', appSystemId: 'chain',
         systemId: 'chain',
         grantID: 'grant',
         ...changed,
@@ -554,8 +677,8 @@ test('keeps contradictory orphan storage associations available for review witho
     grantID: 'grant',
   };
   mockLoadJobs.mockResolvedValue({
-    one: {...saved, appId: 'notes'},
-    two: {...saved, appId: 'calendar'},
+    one: {...saved, appId: 'notes', appSystemId: 'chain'},
+    two: {...saved, appId: 'calendar', appSystemId: 'chain'},
   });
 
   const result = await loadConnectedApps([alice], context);
@@ -698,7 +821,7 @@ test('keeps storage manageable when a grant’s identity history cannot be resol
     saved: {
       network: context.network,
       selectedIdentity: alice,
-      appId: 'notes',
+      appId: 'notes', appSystemId: 'chain',
       systemId: 'chain',
       grantID: 'grant',
     },

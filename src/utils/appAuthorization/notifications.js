@@ -17,6 +17,7 @@ export const authorizationNotifications = (jobs, accountHash) =>
       const waiting = [
         AUTHORIZATION_STATUS.WAITING_FOR_REMOVAL,
         AUTHORIZATION_STATUS.WAITING_FOR_GRANT,
+        AUTHORIZATION_STATUS.WAITING_FOR_STORAGE,
       ].includes(job.status);
       const attention = job.status === AUTHORIZATION_STATUS.EXPIRED;
       const statusText = waiting

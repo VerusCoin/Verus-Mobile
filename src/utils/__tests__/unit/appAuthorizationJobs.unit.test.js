@@ -105,19 +105,25 @@ it('retains exact request and nested gift only in protected storage, with safe r
   expect(mockData.unrelated).toEqual({keep: true});
 });
 
-it('reserves one operation across concurrent copies and changed signature encodings', async () => {
+it('resumes identical signed copies and rejects a different signature for the same operation', async () => {
   const original = request();
-  const copy = requestFromAuthorizationJob(
-    await createAuthorizationJob(original),
-  );
-  copy.signature.signatureAsVch = Buffer.from('a different signature encoding');
-  const jobs = await Promise.all([
-    createAuthorizationJob(copy),
+  const [first, second] = await Promise.all([
+    createAuthorizationJob(original),
     createAuthorizationJob(original),
   ]);
-  expect(jobs[0].id).toBe(jobs[1].id);
+  expect(first.id).toBe(second.id);
+  const copy = requestFromAuthorizationJob(first);
+  copy.signature.signatureAsVch = Buffer.from('a different signature encoding');
+  await expect(findAuthorizationJob(copy)).rejects.toThrow(
+    'different signature',
+  );
+  await expect(createAuthorizationJob(copy)).rejects.toThrow(
+    'different signature',
+  );
   expect(Object.keys(mockData.authorizationJobs.jobs)).toHaveLength(1);
-  expect(jobs[0].requestHex).toBe(original.toBuffer().toString('hex'));
+  expect((await getAuthorizationJob(first.id)).requestHex).toBe(
+    original.toBuffer().toString('hex'),
+  );
 });
 
 it('resumes an admitted operation after expiry without admitting a fresh expired one', async () => {

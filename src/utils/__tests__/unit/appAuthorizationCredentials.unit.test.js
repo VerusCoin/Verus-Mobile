@@ -54,6 +54,7 @@ jest.mock('../../appAuthorization/controls', () => ({
     ...context,
     assertActive: context.assertActive || (() => {}),
   }),
+  authorizationRelatedSource: (systemID, source) => ({...source, systemID}),
   authorizationSource: systemID => ({
     systemID,
     rootSystemID: require('verus-typescript-primitives').DEFAULT_VERUS_CHAINID,
@@ -84,7 +85,7 @@ const grant = new AuthorizationCredential({
   version: new BigNumber(1),
   flags: new BigNumber(0),
   grantID: '11'.repeat(32),
-  signingSystemID: systemID,
+  delegateSystemID: systemID,
   delegateRevision: {txid: '33'.repeat(32), vout: 0},
   delegatorRevision: {txid: '44'.repeat(32), vout: 0},
 });
@@ -171,7 +172,7 @@ it('resolves an omitted grant system on the network root instead of its containi
   mockRevision.systemID = hostUser.systemID;
   const compactGrant = new AuthorizationCredential({
     ...grant.data,
-    signingSystemID: undefined,
+    delegateSystemID: undefined,
   });
   mockCredentials = [compactGrant.toCredential()];
 
@@ -182,8 +183,25 @@ it('resolves an omitted grant system on the network root instead of its containi
   expect(mockResolveIdentities).toHaveBeenCalledWith(
     expect.objectContaining({systemID, rootSystemID: systemID}),
     expect.any(AuthorizationCredential),
+    expect.objectContaining({systemID}),
   );
   expect(view.grants[0].record.toPayload()).not.toHaveProperty('s');
+});
+
+it('resolves the delegate and app outpoints on their independently recorded systems', async () => {
+  const appSystem = toIAddress('app-chain', 'VRSC');
+  mockCredentials = [
+    new AuthorizationCredential({
+      ...grant.data,
+      delegatorSystemID: appSystem,
+    }).toCredential(),
+  ];
+  const view = await loadAuthorizationCredentials(user);
+  expect(mockResolveIdentities).toHaveBeenCalledWith(
+    expect.objectContaining({systemID: user.systemID}),
+    view.grants[0].record,
+    expect.objectContaining({systemID: appSystem}),
+  );
 });
 
 it('retains unresolved grants for removal and retries identity resolution without decrypting again', async () => {

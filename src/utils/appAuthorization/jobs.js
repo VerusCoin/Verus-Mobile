@@ -78,6 +78,7 @@ export const summarizeAuthorizationJob = job => ({
   systemId: job.systemId,
   delegateId: job.delegateId,
   appId: job.appId,
+  appSystemId: job.appSystemId,
   status: job.status,
   kind: job.kind,
   ...(job.kind === 'removal' ? {selectedIdentity: job.selectedIdentity} : {}),
@@ -178,11 +179,25 @@ export const getAuthorizationJob = async (id, options) => {
   return job;
 };
 
+// The operation ID ignores signature encoding for replay protection. A reply
+// acknowledges the exact signed bytes, so a re-signed copy cannot reuse it.
+const matchSignedAuthorizationRequest = (job, requestHex) => {
+  if (job.requestHex !== requestHex) {
+    throw new Error('This authorization was already received with a different signature. Reopen the original signed request.');
+  }
+  return job;
+};
+
 export const findAuthorizationJob = async (request, options) => {
   const context = captureAuthorizationContext(options);
   const id = getAppAuthorizationOperationID(request);
   const jobs = await loadJobs(context);
-  return jobs[id]?.network === context.network ? jobs[id] : null;
+  return jobs[id]?.network === context.network
+    ? matchSignedAuthorizationRequest(
+        jobs[id],
+        request.toBuffer().toString('hex'),
+      )
+    : null;
 };
 
 const writeJob = async (id, updater, context, create = false) => {
@@ -207,6 +222,7 @@ const writeJob = async (id, updater, context, create = false) => {
           'systemId',
           'delegateId',
           'appId',
+          'appSystemId',
           'expiryTime',
         ]) {
           if (proposed[field] !== previous[field])
@@ -293,12 +309,11 @@ export const createAuthorizationJob = async (request, options) => {
   );
   const id = getAppAuthorizationOperationID(request);
   const requestHex = request.toBuffer().toString('hex');
-  // Signature encodings may differ for one logical request. The first admitted
-  // bytes remain authoritative, so replay cannot install a deleted grant anew.
   return writeJob(
     id,
     previous => {
-      if (previous) return previous;
+      if (previous)
+        return matchSignedAuthorizationRequest(previous, requestHex);
       validateAppAuthorizationRequest(request);
       return {
         id,
@@ -309,6 +324,7 @@ export const createAuthorizationJob = async (request, options) => {
         systemId: request.signature.systemID.toIAddress(),
         delegateId: request.signature.identityID.toIAddress(),
         appId: request.appOrDelegatorID.toIAddress(),
+        appSystemId: request.getDelegatorSystemID(),
         expiryTime: authentication.expiryTime.toNumber(),
         hasGift: authorization.gift != null,
         status: authorization.gift
@@ -341,6 +357,15 @@ export const authorizationMaintenanceUsers = (user, options = {}) => {
     left.identityID.localeCompare(right.identityID),
   );
 };
+
+// Grant records may disappear on one chain before a user reviews fees on
+// another. Retrieve the original receipt set independently of current grants.
+export const findPendingStorageRemoval = async (user, storage, context) =>
+  Object.values(await loadJobs(context)).find(job =>
+    job.kind === 'removal' && job.status !== AUTHORIZATION_STATUS.COMPLETE &&
+    job.removalReceiptKeys?.length > 1 && job.network === context.network &&
+    job.selectedIdentity.systemID === user.systemID && job.selectedIdentity.identityID === user.identityID &&
+    JSON.stringify(job.targets.storage) === JSON.stringify(storage));
 
 export const createAuthorizationMaintenanceJob = async (
   user,
@@ -399,6 +424,11 @@ export const refreshAuthorizationJobs = async options => {
           ((job.status !== AUTHORIZATION_STATUS.COMPLETE &&
             job.status !== AUTHORIZATION_STATUS.RESPONSE_READY &&
             job.status !== AUTHORIZATION_STATUS.CANCELLED) ||
+            job.authorizationPlan?.foreignStorageUpdates?.some(
+              batch =>
+                job.transactions?.[`storage-${batch.systemID}`] &&
+                !job.managedStorageSystems?.includes(batch.systemID),
+            ) ||
             (job.authorizationPlan &&
               job.transactions?.grant &&
               ((job.hasGift && !job.giftConfirmed) ||

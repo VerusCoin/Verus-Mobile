@@ -48,6 +48,7 @@ import {
   assertIndependentIdentityControl,
   withAuthorizationReadScope,
   authorizationSource,
+  authorizationRelatedSource,
   withIndependentIdentitySigningKeys,
 } from './controls';
 import {
@@ -64,6 +65,7 @@ import {
 } from './jobs';
 import {
   confirmAuthorizationTransaction,
+  getAuthorizationTransactionStatus,
   submitAuthorizationIdentityUpdate,
 } from './transactions';
 import {
@@ -77,13 +79,13 @@ import {
 // receipt is only "prepared". Stopping locally must never claim it was revoked.
 const approvalMayRemain = job =>
   !!(
-    job.transactions?.[GRANT_RECEIPT_KEY] ||
+    Object.keys(job.transactions || {}).length ||
     job.grantConfirmed ||
-    (job.responseHex && job.outcome !== AppAuthorizationOutcome.CANCELLED)
+    (job.responseHex && job.outcome !== AppAuthorizationOutcome.REJECTED)
   );
 
 const canNotifyCancellation = job =>
-  job.outcome === AppAuthorizationOutcome.CANCELLED &&
+  job.outcome === AppAuthorizationOutcome.REJECTED &&
   job.status === STATUS.CANCELLED &&
   !approvalMayRemain(job) &&
   !!job.selectedIdentity?.identityID &&
@@ -93,7 +95,7 @@ const canNotifyCancellation = job =>
 const assertCancellationResponseSafe = job => {
   if (
     (job.status === STATUS.CANCELLED ||
-      job.outcome === AppAuthorizationOutcome.CANCELLED) &&
+      job.outcome === AppAuthorizationOutcome.REJECTED) &&
     approvalMayRemain(job)
   ) {
     throw new Error(
@@ -128,7 +130,7 @@ const localAuthorizationReview = (job, delegate = job.approvedDelegate) => {
     selectedIdentity: job.selectedIdentity,
     selectionsLocked:
       job.status === STATUS.CANCELLED ||
-      job.outcome === AppAuthorizationOutcome.CANCELLED ||
+      job.outcome === AppAuthorizationOutcome.REJECTED ||
       (job.approved === true && Object.keys(job.transactions || {}).length > 0),
     storageBindings: (
       job.requestedStorageBindings ||
@@ -136,6 +138,7 @@ const localAuthorizationReview = (job, delegate = job.approvedDelegate) => {
       []
     ).map(binding => ({
       storageIdentity: binding.storageID,
+      storageSystemID: binding.storageSystemID ?? job.systemId,
       revocationIdentity: binding.revocationID,
       recoveryIdentity: binding.recoveryID,
     })),
@@ -175,6 +178,11 @@ const checkAdmission = async (job, context) => {
     validateAppAuthorizationRequest(request),
   );
   const source = authorizationSource(job.systemId, context);
+  const appSource = authorizationRelatedSource(
+    job.appSystemId,
+    source,
+    context,
+  );
   const signature = await source.client.getSignatureInfo(
     job.delegateId,
     request.signature.signatureAsVch.toString('base64'),
@@ -183,14 +191,21 @@ const checkAdmission = async (job, context) => {
   // Historical evidence and SDK verification are independent reads. Keep the
   // final current-D lookup afterward so the displayed baseline is still fresh.
   const [valid, signedDelegate, delegator] = await Promise.all([
-    source.client.verifyGenericRequest(request),
+    source.client.verifyGenericRequest(
+      request,
+      undefined,
+      job.systemId,
+      undefined,
+      false,
+      systemID => authorizationRelatedSource(systemID, source, context).client,
+    ),
     loadIdentityRevision(
       source,
       {systemID: job.systemId, identityID: job.delegateId},
       signature.height,
     ),
-    assertAppDelegatorProfileSupportedV1(source, {
-      systemID: job.systemId,
+    assertAppDelegatorProfileSupportedV1(appSource, {
+      systemID: job.appSystemId,
       identityID: job.appId,
     }),
   ]);
@@ -226,8 +241,8 @@ const assertApprovedDelegatorCurrent = async (job, current, context) => {
   const original = sameRevision(approved, current)
     ? current
     : await loadIdentityRevisionAtOutpoint(
-        authorizationSource(job.systemId, context),
-        {systemID: job.systemId, identityID: job.appId},
+        authorizationSource(job.appSystemId, context),
+        {systemID: job.appSystemId, identityID: job.appId},
         {txid: approved.txid, vout: approved.vout},
       );
 
@@ -238,9 +253,10 @@ const assertApprovedDelegatorCurrent = async (job, current, context) => {
   }
 };
 
-const normalizedBindings = bindings =>
+const normalizedBindings = (bindings, delegateSystemID) =>
   (bindings || []).map(binding => ({
     storageID: binding.storageIdentity,
+    storageSystemID: binding.storageSystemID ?? delegateSystemID,
     revocationID: binding.revocationIdentity,
     recoveryID: binding.recoveryIdentity,
   }));
@@ -252,7 +268,10 @@ const managementRecords = job =>
         version: AuthorizationStorageBindingCredential.VERSION_CURRENT,
         grantID: job.grantID,
         relationshipIndex,
-        // Setup is on the grant's system, so each binding inherits it.
+        storageSystemID:
+          binding.storageSystemID === job.systemId
+            ? undefined
+            : binding.storageSystemID,
         storageID: binding.storageID,
       }),
   );
@@ -264,7 +283,9 @@ const authorizationGrant = (job, records, rootSystemID) =>
       ? AuthorizationCredential.FLAG_CONTAINS_STORAGE_BINDINGS
       : AuthorizationCredential.FLAGS_NONE,
     grantID: job.grantID,
-    ...(job.systemId !== rootSystemID ? {signingSystemID: job.systemId} : {}),
+    delegateSystemID: job.systemId === rootSystemID ? undefined : job.systemId,
+    delegatorSystemID:
+      job.appSystemId === job.systemId ? undefined : job.appSystemId,
     delegateRevision: {
       txid: job.approvedDelegate.txid,
       vout: job.approvedDelegate.vout,
@@ -297,6 +318,22 @@ const responseIdentityControlContext = (job, user, context) => ({
     ) === true,
 });
 
+const verifyStorageControl = async (job, records, context) => {
+  if (!records.length) return;
+  const {primaryaddresses, minimumsignatures} = job.approvedDelegate.identity;
+  const appKeyIDs = [
+    ...getIdentityPrimaryKeyIDs(primaryaddresses, minimumsignatures),
+  ];
+  for (const record of records) {
+    await assertAuthorizationStorageControl(
+      record,
+      appKeyIDs,
+      context,
+      job.systemId,
+    );
+  }
+};
+
 const checkSetup = async (job, context) => {
   const user = await assertIndependentIdentityControl(
     job.selectedIdentity,
@@ -307,28 +344,12 @@ const checkSetup = async (job, context) => {
     ...job.selectedIdentity,
     parentID: user.identity.parent,
   });
-  const records = managementRecords(job);
-  if (records.length) {
-    const appKeyIDs = [
-      ...getIdentityPrimaryKeyIDs(
-        job.approvedDelegate.identity.primaryaddresses,
-        job.approvedDelegate.identity.minimumsignatures,
-      ),
-    ];
-    for (const record of records) {
-      await assertAuthorizationStorageControl(
-        record,
-        appKeyIDs,
-        context,
-        job.systemId,
-      );
-    }
-  }
+  await verifyStorageControl(job, managementRecords(job), context);
   assertAuthorizationContext(context);
   return user;
 };
 
-const assertReviewedGrantCanSubmit = (jobId, context) =>
+const assertReviewedPlanCanSubmit = (jobId, context, pendingSystemID) =>
   withAuthorizationReadScope(context, async context => {
     const job = await getAuthorizationJob(jobId, context);
     if (
@@ -341,12 +362,30 @@ const assertReviewedGrantCanSubmit = (jobId, context) =>
       );
     }
     const {assertAuthorizationPlanCurrent} = require('./plan');
-    await assertAuthorizationPlanCurrent(job, context);
+    for (const batch of job.authorizationPlan.foreignStorageUpdates || []) {
+      if (batch.systemID === pendingSystemID) break;
+      const receipt = job.transactions?.[`storage-${batch.systemID}`];
+      if (
+        !receipt ||
+        !(await confirmAuthorizationTransaction(receipt, context))
+      ) {
+        throw new Error('Wait for the shared storage update to confirm.');
+      }
+    }
+    await assertAuthorizationPlanCurrent(job, context, pendingSystemID);
     const admitted = await checkAdmission(job, context);
     if (!sameRevision(admitted.delegate, job.approvedDelegate)) {
       throw new Error(
         'The delegate authority changed. Review again before submitting.',
       );
+    }
+    if (!pendingSystemID) {
+      // The local batch still has to install its own storage keys. Every remote
+      // storage identity must already provide the control promised by the grant.
+      const remote = managementRecords(job).filter(
+        record => record.getSystemID(job.systemId) !== job.systemId,
+      );
+      await verifyStorageControl(job, remote, context);
     }
     // Content-only app updates need no new consent. The immutable approved
     // signing policy must still be permitted by the app's current identity.
@@ -361,7 +400,7 @@ const resumeGrantSubmission = async (job, context) => {
     {
       ...job.selectedIdentity,
       receiptKey: GRANT_RECEIPT_KEY,
-      beforeSend: () => assertReviewedGrantCanSubmit(job.id, context),
+      beforeSend: () => assertReviewedPlanCanSubmit(job.id, context),
     },
     context,
   );
@@ -393,13 +432,19 @@ export const loadAuthorizationReview = (jobId, options) =>
         reviewedDelegate = delegate;
         reviewedDelegator = delegator;
       }
-      const source = authorizationSource(job.systemId, context);
       const app =
         reviewedDelegator ||
-        (await loadIdentityRevision(source, {
-          systemID: job.systemId,
-          identityID: job.appId,
-        }));
+        (await loadIdentityRevision(
+          authorizationRelatedSource(
+            job.appSystemId,
+            authorizationSource(job.systemId, context),
+            context,
+          ),
+          {
+            systemID: job.appSystemId,
+            identityID: job.appId,
+          },
+        ));
       assertAuthorizationContext(context);
       const requestedUsers = [
         ...new Set(
@@ -413,7 +458,7 @@ export const loadAuthorizationReview = (jobId, options) =>
       return {
         ...localAuthorizationReview(job, reviewedDelegate),
         requestedUserID: requestedUsers.length === 1 ? requestedUsers[0] : null,
-        appEncryption: {
+        appEncryption: appEncryption && {
           returnESK: appEncryption.returnESK(),
           hasDerivationID: appEncryption.hasDerivationID(),
         },
@@ -421,6 +466,7 @@ export const loadAuthorizationReview = (jobId, options) =>
         offers: (authorization.offeredIdentities || []).map(offer => ({
           role: offer.role,
           identityID: offer.identity.toIAddress(),
+          systemID: offer.systemID?.toIAddress() ?? job.systemId,
         })),
         requiresSharedStorage: !authorization.flags
           .and(AppAuthorizationRequestDetails.FLAG_REQUIRES_SHARED_STORAGE)
@@ -444,6 +490,7 @@ const submitAuthorizationPlan = async (job, selection, admitted, context) => {
     {systemID: job.systemId, identityID: job.delegateId},
     job.appId,
     admitted.request.getRawDataSha256().toString('hex'),
+    job.appSystemId,
   );
   const approval = {
     selectedIdentity,
@@ -482,14 +529,62 @@ const submitAuthorizationPlan = async (job, selection, admitted, context) => {
       ? {...update, contentmultimap}
       : update,
   );
+  const prepared = {
+    ...approval,
+    authorizationPlan: {...plan, updates},
+    expectedGrant: grant.toPayload(),
+    unresolvedGiftIdentities: plan.giftIdentityIDs,
+  };
+  return submitReviewedPlan({...job, ...prepared}, context, prepared);
+};
+
+// Storage on a different chain must confirm before the grant can commit to it.
+// Persist the entire approved plan with the first signed transaction. A retry
+// reuses that plan and each chain's receipt, including after an app restart.
+const submitReviewedPlan = async (job, context, jobChanges) => {
+  const plan = job.authorizationPlan;
+  let changes = jobChanges;
+  for (const batch of plan.foreignStorageUpdates || []) {
+    const receiptKey = `storage-${batch.systemID}`;
+    const saved = job.transactions?.[receiptKey];
+    const status =
+      saved?.status === 'submitted'
+        ? await getAuthorizationTransactionStatus(saved, context)
+        : 'missing';
+    if (status === 'pending') return summarizeAuthorizationJob(job);
+    if (status !== 'confirmed') {
+      const receipt = await submitAuthorizationIdentityUpdate(
+        job.id,
+        {
+          ...batch,
+          identityID: batch.updates[0].identityID,
+          receiptKey,
+          jobChanges: changes && {
+            ...changes,
+            status: STATUS.WAITING_FOR_STORAGE,
+          },
+          beforeSend: () =>
+            assertReviewedPlanCanSubmit(job.id, context, batch.systemID),
+        },
+        context,
+      );
+      changes = undefined;
+      job = await getAuthorizationJob(job.id, context);
+      if (!(await confirmAuthorizationTransaction(receipt, context))) {
+        return summarizeAuthorizationJob(job);
+      }
+    }
+    job = await registerConfirmedStorage(job, batch.systemID, context);
+  }
+
   const giftSystem = job.giftDiscovery?.systems.find(
     system => system.systemId === job.systemId,
   );
   await submitAuthorizationIdentityUpdate(
     job.id,
     {
-      ...selectedIdentity,
-      updates,
+      ...job.selectedIdentity,
+      updates: plan.updates,
       signingIdentities: plan.signingIdentities,
       signingKeyIDs: plan.signingKeyIDs,
       donorKeys: plan.ownerWalletBinding ? [giftSystem.claimWif] : [],
@@ -497,18 +592,29 @@ const submitAuthorizationPlan = async (job, selection, admitted, context) => {
       giftFunding: plan.giftFunding,
       sweepFunding: !!plan.ownerWalletBinding,
       receiptKey: GRANT_RECEIPT_KEY,
-      jobChanges: {
-        ...approval,
-        authorizationPlan: {...plan, updates},
-        expectedGrant: grant.toPayload(),
-        unresolvedGiftIdentities: plan.giftIdentityIDs,
-      },
-      beforeSend: () => assertReviewedGrantCanSubmit(job.id, context),
+      jobChanges: changes,
+      beforeSend: () => assertReviewedPlanCanSubmit(job.id, context),
     },
     context,
   );
   invalidateAuthorizationCredentials();
   return reconcileAuthorizationJob(job.id, context);
+};
+
+const registerConfirmedStorage = async (job, systemID, context) => {
+  if (job.managedStorageSystems?.includes(systemID)) return job;
+  const {recordAuthorizationStorageIdentities} = require('./plan');
+  await recordAuthorizationStorageIdentities(job, context, [], [], systemID);
+  return updateAuthorizationJob(
+    job.id,
+    current => ({
+      ...current,
+      managedStorageSystems: [
+        ...new Set([...(current.managedStorageSystems || []), systemID]),
+      ],
+    }),
+    context,
+  );
 };
 
 export const approveAuthorization = async (jobId, selection, options) => {
@@ -527,6 +633,13 @@ export const approveAuthorization = async (jobId, selection, options) => {
       await resumeGrantSubmission(job, context);
       return reconcileAuthorizationJob(jobId, context);
     }
+    if (job.authorizationPlan && job.approved) {
+      // Signing a subsequent transaction requires a fresh explicit continuation.
+      await withAuthorizationReadScope(context, scoped =>
+        checkAdmission(job, scoped),
+      );
+      return submitReviewedPlan(job, context);
+    }
     const {request, delegate, delegator} = await withAuthorizationReadScope(
       context,
       scoped => checkAdmission(job, scoped),
@@ -542,21 +655,10 @@ export const approveAuthorization = async (jobId, selection, options) => {
     const selectedIdentity = selection.selectedIdentity;
     if (!selectedIdentity?.identityID || !selectedIdentity.systemID)
       throw new Error('Select an independently controlled user identity.');
-    const bindings = normalizedBindings(selection.storageBindings);
-    if (
-      new Set(bindings.map(binding => binding.storageID)).size !==
-        bindings.length ||
-      bindings.some(
-        binding =>
-          binding.storageID === selectedIdentity.identityID ||
-          binding.storageID === binding.revocationID ||
-          binding.storageID === binding.recoveryID,
-      )
-    ) {
-      throw new Error(
-        'Storage must use separate, independently controlled user, revocation and recovery identities.',
-      );
-    }
+    const bindings = normalizedBindings(
+      selection.storageBindings,
+      job.systemId,
+    );
     const {authorization} = validateAppAuthorizationRequest(request);
     if (
       !authorization.flags
@@ -594,8 +696,13 @@ const checkConfirmedGrant = async (job, context) => {
   }
   const controlledUser = await checkSetup(job, context);
   const source = authorizationSource(job.systemId, context);
-  const delegator = await assertAppDelegatorProfileSupportedV1(source, {
-    systemID: job.systemId,
+  const appSource = authorizationRelatedSource(
+    job.appSystemId,
+    source,
+    context,
+  );
+  const delegator = await assertAppDelegatorProfileSupportedV1(appSource, {
+    systemID: job.appSystemId,
     identityID: job.appId,
   });
   await assertApprovedDelegatorCurrent(job, delegator, context);
@@ -668,6 +775,18 @@ export const reconcileAuthorizationJob = async (jobId, options) => {
     return reconcileAuthorizationRemoval(job, context);
   }
   const receipt = job.transactions?.[GRANT_RECEIPT_KEY];
+  // A local stop or expiry can leave confirmed storage access on another chain.
+  // Classify those identities for cleanup even when no grant was ever submitted.
+  for (const batch of job.authorizationPlan?.foreignStorageUpdates || []) {
+    const storageReceipt = job.transactions?.[`storage-${batch.systemID}`];
+    if (
+      storageReceipt &&
+      !job.managedStorageSystems?.includes(batch.systemID) &&
+      (await confirmAuthorizationTransaction(storageReceipt, context))
+    ) {
+      job = await registerConfirmedStorage(job, batch.systemID, context);
+    }
+  }
   let receiptConfirmed;
   let recoveredGift = false;
   if (job.authorizationPlan && job.hasGift && !job.giftConfirmed && receipt) {
@@ -854,18 +973,16 @@ export const prepareAuthorizationResponse = async (jobId, options) => {
       userContext,
     );
     let appEncryptionResponse;
-    if (success) {
-      // A timely submitted grant may confirm after request expiry. The saved
-      // receipt and final reconciliation govern completion; this structural
-      // check must not start a new, independently authorized operation.
-      const {appEncryption} = validateAppAuthorizationRequest(request, {
-        checkExpiry: false,
-      });
+    // A timely submitted grant may confirm after the request expires.
+    const {appEncryption} = validateAppAuthorizationRequest(request, {
+      checkExpiry: false,
+    });
+    if (success && appEncryption) {
       const {
         deriveEncryptedAppEncryptionResponse,
         buildEncryptedAppEncryptionResponseDetail,
       } = require('../deeplink/handlers/appEncryptionRequestHandler');
-      const requestHash = request.getRawDataSha256().toString('hex');
+      const requestHash = request.getRawDataSha256(true).toString('hex');
       const binding = JSON.stringify(job.selectedIdentity);
       let saved = job.appEncryptionResponse;
       if (
@@ -905,21 +1022,16 @@ export const prepareAuthorizationResponse = async (jobId, options) => {
     let response = createAppAuthorizationResponse(request, {
       user: {...job.selectedIdentity, parentID: user.identity.parent},
       outcome,
-      ...(success ? {appEncryptionResponse} : {}),
+      ...(appEncryptionResponse ? {appEncryptionResponse} : {}),
       ...(success && job.storageBindings?.length
         ? {
-            // Jobs retain address strings; the response codec requires compact
-            // identity objects for every storage and authority binding.
-            storageBindings: job.storageBindings.map(binding => ({
-              storageIdentity: CompactIAddressObject.fromAddress(
-                binding.storageID,
-              ),
-              revocationIdentity: CompactIAddressObject.fromAddress(
-                binding.revocationID,
-              ),
-              recoveryIdentity: CompactIAddressObject.fromAddress(
-                binding.recoveryID,
-              ),
+            storageIDs: job.storageBindings.map(binding => ({
+              storageID: CompactIAddressObject.fromAddress(binding.storageID),
+              systemID:
+                binding.storageSystemID &&
+                binding.storageSystemID !== job.systemId
+                  ? CompactIAddressObject.fromAddress(binding.storageSystemID)
+                  : undefined,
             })),
           }
         : {}),
@@ -1002,12 +1114,12 @@ export const prepareAuthorizationResponse = async (jobId, options) => {
       job = await updateAuthorizationJob(
         jobId,
         {
-          ...(success
+          ...(appEncryptionResponse
             ? {appEncryptionResponse: job.appEncryptionResponse}
             : {}),
           responseHex: response.toBuffer().toString('hex'),
           status:
-            outcome === AppAuthorizationOutcome.CANCELLED
+            outcome === AppAuthorizationOutcome.REJECTED
               ? STATUS.CANCELLED
               : STATUS.RESPONSE_READY,
         },
@@ -1055,7 +1167,7 @@ export const cancelAuthorization = async (jobId, selectedIdentity, options) => {
             : selectedIdentity || job.selectedIdentity,
         outcome: committed
           ? job.outcome ?? AppAuthorizationOutcome.SUCCESS
-          : AppAuthorizationOutcome.CANCELLED,
+          : AppAuthorizationOutcome.REJECTED,
         status: STATUS.CANCELLED,
         cancellationResponseSent: job.cancellationResponseSent === true,
       },
@@ -1066,17 +1178,22 @@ export const cancelAuthorization = async (jobId, selectedIdentity, options) => {
   });
 };
 
-const preparedResponseFromJob = job => {
+const preparedResponseFromJob = (job, request) => {
   assertCancellationResponseSafe(job);
   if (!job.responseHex)
     throw new Error('Prepare the authorization response first.');
   if (!/^(?:[0-9a-f]{2})+$/i.test(job.responseHex))
     throw new Error('The saved response is invalid.');
-  const response = new GenericResponse();
+  const response = new GenericResponse({
+    details: [],
+    requestDelegateSystemID: job.systemId,
+  });
   const bytes = Buffer.from(job.responseHex, 'hex');
   if (
     response.fromBuffer(bytes) !== bytes.length ||
-    !response.toBuffer().equals(bytes)
+    !response.toBuffer().equals(bytes) ||
+    !response.requestHashType?.eqn(EHashTypes.HASH_SHA256) ||
+    !response.requestHash?.equals(request.getRawDataSha256(true))
   ) {
     throw new Error('The saved response is invalid.');
   }
@@ -1087,7 +1204,10 @@ const preparedResponseFromJob = job => {
 export const loadPreparedAuthorizationResponse = async (jobId, options) => {
   const context = captureAuthorizationContext(options);
   const job = await getAuthorizationJob(jobId, context);
-  const response = preparedResponseFromJob(job);
+  const response = preparedResponseFromJob(
+    job,
+    requestFromAuthorizationJob(job),
+  );
   assertAuthorizationContext(context);
   return response;
 };
@@ -1099,15 +1219,15 @@ export const deliverAuthorizationResponse = async (jobId, options) => {
     const job = await getAuthorizationJob(jobId, context);
     // Cancellation can occur after preparation releases its lock. Check again
     // before delivering frozen bytes or changing the durable completion state.
-    const response = preparedResponseFromJob(job);
     const request = requestFromAuthorizationJob(job);
+    const response = preparedResponseFromJob(job, request);
     const redirects = isRedirectResponseUri(
       getGenericResponseUri(request.responseURIs),
     );
     const complete = async () => {
       const completed = await updateAuthorizationJob(
         jobId,
-        job.outcome === AppAuthorizationOutcome.CANCELLED
+        job.outcome === AppAuthorizationOutcome.REJECTED
           ? {status: STATUS.CANCELLED, cancellationResponseSent: true}
           : {status: STATUS.COMPLETE},
         context,
@@ -1172,6 +1292,8 @@ const reconcileAuthorizationRemoval = async (job, context) => {
 /** Remove every effective copy for an instance, retaining portable cleanup records. */
 export const revokeAuthorization = async (user, appID, delegateID, options) => {
   const {preserveInheritedStorageSystems} = require('./storageManagement');
+  const appSystemID = options?.appSystemID ?? user.systemID;
+  const delegateSystemID = options?.delegateSystemID ?? user.systemID;
   const context = captureAuthorizationContext(options);
   const views = [];
   for (const selectedUser of authorizationMaintenanceUsers(user, options)) {
@@ -1179,7 +1301,10 @@ export const revokeAuthorization = async (user, appID, delegateID, options) => {
     const grants = view.grants.filter(
       entry =>
         entry.identities?.appID === appID &&
-        entry.identities?.delegateID === delegateID,
+        entry.identities?.delegateID === delegateID &&
+        entry.record.getDelegateSystemID(view.rootSystemID) ===
+          delegateSystemID &&
+        entry.record.getDelegatorSystemID(view.rootSystemID) === appSystemID,
     );
     if (grants.length) views.push({user: selectedUser, view, grants});
   }
@@ -1190,7 +1315,9 @@ export const revokeAuthorization = async (user, appID, delegateID, options) => {
   ].sort();
   const targets = {
     appID,
+    appSystemID,
     delegateID,
+    delegateSystemID,
     users: views.map(view => view.user),
     grantIDs,
     values: grants

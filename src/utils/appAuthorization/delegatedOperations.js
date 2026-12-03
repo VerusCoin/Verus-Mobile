@@ -271,6 +271,8 @@ const assertResponseBinding = (request, user, response) => {
     response.signature.systemID.toIAddress() !== user.systemID ||
     response.appOrDelegatorID?.toIAddress() !==
       request.appOrDelegatorID.toIAddress() ||
+    response.getDelegatorSystemID(request.signature.systemID.toIAddress()) !==
+      request.getDelegatorSystemID() ||
     !response.requestHash?.equals(request.getRawDataSha256())
   ) {
     throw new Error(
@@ -446,7 +448,10 @@ const readPreparedDelegatedResponse = async (request, user, options) => {
   ) {
     throw new Error('The saved delegated response has invalid encoding.');
   }
-  const response = new GenericResponse();
+  const response = new GenericResponse({
+    details: [],
+    requestDelegateSystemID: request.signature.systemID.toIAddress(),
+  });
   const bytes = Buffer.from(saved.responseHex, 'hex');
   if (
     response.fromBuffer(bytes) !== bytes.length ||

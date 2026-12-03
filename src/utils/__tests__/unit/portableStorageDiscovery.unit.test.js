@@ -415,3 +415,13 @@ test('stops classification when the originating screen or session changes during
   expect(mockMarkStorage).not.toHaveBeenCalled();
   expect(mockRefreshWallet).not.toHaveBeenCalled();
 });
+
+test('restores a foreign storage relationship under its own chain with the qualified owner', async () => {
+  mockSource.mockImplementation(system => ({coin: {id: system === systemID ? 'VRSC' : 'REMOTE', testnet: false}, rpc: {getInfo: async () => ({result: {chainid: system}})}}));
+  mockView.storageBindings[0].record.data.storageSystemID = otherSystemID;
+  mockData.linked_ids.REMOTE = {[storageID]: 'remote-storage@'};
+  const listed = await listAuthorizationStorageAccess(user, context);
+  expect(listed).toEqual([expect.objectContaining({storageSystemID: otherSystemID, storageID})]);
+  expect(mockMarkStorage).toHaveBeenCalledWith(storageID, 'remote-storage@', 'REMOTE', `${systemID}:${user.identityID}`, context);
+  expect(mockData.linked_ids.VRSC[storageID]).toBe('notes-storage@');
+});

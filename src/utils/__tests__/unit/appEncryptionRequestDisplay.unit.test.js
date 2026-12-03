@@ -20,8 +20,9 @@ beforeEach(() => {
   getBlock.mockResolvedValue({result: {time: 12345}});
 });
 
-const scopedRequest = (appID = 'iApp', systemID = 'iPBaaSChain') => ({
+const scopedRequest = (appID = 'iApp', systemID = 'iPBaaSChain', appSystemID = systemID) => ({
   hasAppOrDelegatorID: () => true,
+  getDelegatorSystemID: () => appSystemID,
   appOrDelegatorID: {toIAddress: () => appID},
   signature: {
     systemID: {toIAddress: () => systemID},
@@ -83,6 +84,18 @@ it('reuses the signer lookup when the explicit app and signer are the same ident
     appOrDelegatorID: 'iDelegate', appOrDelegatorFqn: 'same-app@',
   });
   expect(getIdentity).toHaveBeenCalledTimes(1);
+});
+
+it('resolves the same address independently on two different systems', async () => {
+  CoinDirectory.getBasicCoinObj.mockImplementation(system => ({
+    system_id: system, vrpc_endpoints: [`https://${system}.invalid`],
+  }));
+  getIdentity.mockImplementation(async system => ({result: {fullyqualifiedname: `${system}.VRSC@`}}));
+  await expect(getSignedRequestDisplayProps(scopedRequest('iDelegate', 'delegatechain', 'appchain')))
+    .resolves.toMatchObject({signerFqn: 'delegatechain@', appOrDelegatorFqn: 'appchain@'});
+  expect(getIdentity.mock.calls).toEqual([
+    ['delegatechain', 'iDelegate'], ['appchain', 'iDelegate'],
+  ]);
 });
 
 it('forwards both app and delegate metadata to the authentication review', async () => {

@@ -5,9 +5,11 @@ import {ECPair, IdentitySignature, networks} from '@bitgo/utxo-lib';
 import {
   VerusIdInterface,
   createAppAuthorizationRequest,
+  createAppAuthorizationResponse,
 } from 'verusid-ts-client';
 import {
   AppEncryptionRequestDetails,
+  AppAuthorizationOutcome,
   AppEncryptionRequestOrdinalVDXFObject,
   AuthenticationRequestDetails,
   AuthenticationRequestOrdinalVDXFObject,
@@ -17,6 +19,7 @@ import {
   DELEGATOR_PROFILE_VDXF_KEY,
   EHashTypes,
   GenericRequest,
+  GenericResponse,
   RecipientConstraint,
   SaplingPaymentAddress,
   VerifiableSignatureData,
@@ -27,9 +30,11 @@ import {
   assertSignedRequestAuthorization,
   withAppEncryptionSigningKeys,
 } from '../../deeplink/validator/appEncryptionAuthorization';
+import {encryptGenericResponseDetails} from '../../deeplink/genericResponse/encryptGenericResponseDetails';
 
 let mockState;
 let mockClient;
+let mockRemoteClient;
 let mockOriginal;
 let mockCurrent;
 let mockApp;
@@ -41,6 +46,10 @@ const mockLoadCredentials = jest.fn();
 const mockIndependent = jest.fn();
 const mockFreshView = jest.fn();
 const mockReadServiceData = jest.fn();
+const mockEncryptData = jest.fn();
+jest.mock('../../api/channels/dlight/requests/encrypt', () => ({
+  encryptData: (...args) => mockEncryptData(...args),
+}));
 jest.mock('../../../store', () => ({getState: () => mockState}));
 jest.mock('../../auth/authBox', () => ({
   requestPrivKey: jest.fn(),
@@ -58,13 +67,16 @@ jest.mock('../../CoinData/CoinDirectory', () => ({
 }));
 jest.mock('../../vrpc/vrpcInterface', () => ({
   initEndpoint: jest.fn(),
-  getVerusIdInterface: () => {
+  getVerusIdInterface: system => {
     const {VerusIdInterface} = jest.requireActual('verusid-ts-client');
+    const rpc = mockRemoteClient?.interface.chain === system
+      ? mockRemoteClient.interface
+      : mockClient.interface;
     const client = new VerusIdInterface(
-      mockClient.interface.chain,
+      rpc.chain,
       'https://example.invalid',
     );
-    client.interface = mockClient.interface;
+    client.interface = rpc;
     return client;
   },
 }));
@@ -162,11 +174,12 @@ const recordsFor = (
   },
 ];
 
-const signedRequest = (keys, recipientConstraints = []) => {
+const signedRequest = (keys, recipientConstraints = [], delegatorSystemID) => {
   const request = new GenericRequest({
     createdAt: new BigNumber(now()),
     salt: Buffer.alloc(32, 1),
     appOrDelegatorID: CompactIAddressObject.fromAddress(appID),
+    delegatorSystemID,
     signature: new VerifiableSignatureData({
       version: VerifiableSignatureData.DEFAULT_VERSION,
       systemID: CompactIAddressObject.fromAddress(systemID),
@@ -259,6 +272,7 @@ beforeEach(() => {
   ]);
   const userRevision = revision(user.identityID, [userKey]);
   mockClient = new VerusIdInterface(systemID, 'https://example.invalid');
+  mockRemoteClient = null;
   mockClient.interface.getInfo = jest.fn(async () => ({
     result: {chainid: systemID, blocks: READ_HEIGHT, longestchain: READ_HEIGHT},
   }));
@@ -295,7 +309,7 @@ beforeEach(() => {
     version: new BigNumber(1),
     flags: new BigNumber(0),
     grantID: '55'.repeat(32),
-    signingSystemID: systemID,
+    delegateSystemID: systemID,
     delegateRevision: {txid: mockOriginal.txid, vout: 0},
     delegatorRevision: {
       txid: mockApp.txid,
@@ -338,6 +352,29 @@ it('admits an external app only after finding a verified grant in a linked ident
   expect(result.user).toBeUndefined();
   expect(mockLoadCredentials).toHaveBeenCalledWith(user, expect.anything());
   expect(mockIndependent).toHaveBeenCalled();
+});
+
+it('verifies a remote app on its selected chain and requires the grant for that chain', async () => {
+  const remoteSystem = toIAddress('remote-chain', 'VRSC');
+  mockCoins.REMOTE = {...mockCoins.VRSC, id: 'REMOTE', system_id: remoteSystem};
+  mockRemoteClient = new VerusIdInterface(remoteSystem, 'https://remote.invalid');
+  const remote = mockRemoteClient.interface;
+  remote.getInfo = jest.fn(async () => ({
+    result: {chainid: remoteSystem, blocks: READ_HEIGHT, longestchain: READ_HEIGHT},
+  }));
+  remote.getIdentity = jest.fn(async () => ({result: mockApp}));
+  remote.getIdentityContent = jest.fn(async () => ({
+    result: {...mockApp, fromheight: 0, toheight: READ_HEIGHT},
+  }));
+  remote.getRawTransaction = mockClient.interface.getRawTransaction;
+  remote.getBlock = mockClient.interface.getBlock;
+  const request = signedRequest([retainedKey], [], remoteSystem);
+  await expect(assertAppEncryptionAuthorization(request, user)).rejects.toThrow(/No current app approval/);
+
+  mockRecords = recordsFor(user, {delegatorSystemID: remoteSystem});
+  await expect(assertAppEncryptionAuthorization(request, user)).resolves.toMatchObject({delegated: true});
+  expect(remote.getIdentityContent).toHaveBeenCalled();
+  expect(mockClient.interface.getIdentityContent).not.toHaveBeenCalled();
 });
 
 it.each(['no linked identity', 'no matching grant'])(
@@ -746,6 +783,7 @@ it.each([false, true])(
       createdAt: new BigNumber(now()),
       expiryTime: new BigNumber(now() + 3600),
       salt: Buffer.alloc(32, 2),
+      appEncryption: false,
       encryptResponseToAddress: new SaplingPaymentAddress({
         d: Buffer.alloc(11, 3),
         pkD: Buffer.alloc(32, 4),
@@ -768,6 +806,40 @@ it.each([false, true])(
     expect(mockReadServiceData).not.toHaveBeenCalled();
   },
 );
+
+it('produces an SDK-verifiable encrypted reply for a two-detail request with a remote delegator', async () => {
+  const request = createAppAuthorizationRequest({
+    appID,
+    delegatorSystemID: toIAddress('remote-chain', 'VRSC'),
+    delegate: {systemID, identityID: delegateID},
+    requestID: toIAddress('request', 'VRSC'),
+    expiryTime: new BigNumber(now() + 3600),
+    appEncryption: false,
+    encryptResponseToAddress: new SaplingPaymentAddress({
+      d: Buffer.alloc(11, 3), pkD: Buffer.alloc(32, 4),
+    }),
+  });
+  await mockClient.signGenericRequest(request, retainedKey.toWIF(), mockOriginal, SIGNED_HEIGHT);
+  const response = createAppAuthorizationResponse(request, {user, outcome: AppAuthorizationOutcome.SUCCESS});
+  let plaintext;
+  mockEncryptData.mockImplementation(async (_, hex) => {
+    plaintext = Buffer.from(hex, 'hex');
+    return {
+      encryptedData: Buffer.alloc(plaintext.length + 16, 5).toString('hex'),
+      ephemeralPublicKey: '11'.repeat(32),
+    };
+  });
+  await encryptGenericResponseDetails({request, response});
+  await mockClient.signGenericResponse(response, userKey.toWIF(), revision(user.identityID, [userKey]), SIGNED_HEIGHT);
+  const parsed = new GenericResponse({details: [], requestDelegateSystemID: systemID});
+  parsed.fromBuffer(response.toBuffer());
+  expect(parsed.detailsAreEncrypted()).toBe(true);
+  expect(parsed.hasMultiDetails()).toBe(false);
+  expect(parsed.getDelegatorSystemID()).toBe(request.getDelegatorSystemID());
+  expect(parsed.requestHash).toEqual(request.getRawDataSha256(true));
+  await expect(mockClient.verifyAppAuthorizationResponse(parsed, request, user, undefined, () => plaintext))
+    .resolves.toBe(true);
+});
 
 it.each(['request', 'expiry'])(
   'does not sign when %s changes during the final RPC batch',

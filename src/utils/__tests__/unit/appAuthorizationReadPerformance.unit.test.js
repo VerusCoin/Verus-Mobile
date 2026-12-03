@@ -326,7 +326,7 @@ beforeEach(() => {
     version: AuthorizationCredential.VERSION_CURRENT,
     flags: AuthorizationCredential.FLAG_CONTAINS_STORAGE_BINDINGS,
     grantID: GRANT_ID,
-    signingSystemID: SYSTEM,
+    delegateSystemID: SYSTEM,
     delegateRevision: {
       txid: mockOriginalDelegate.txid,
       vout: 0,

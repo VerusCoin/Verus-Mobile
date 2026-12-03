@@ -20,6 +20,7 @@ export const prepareGenericResponseForSigning = ({
     response.appOrDelegatorID = CompactIAddressObject.fromAddress(
       request.appOrDelegatorID.toIAddress(),
     );
+    response.delegatorSystemID = request.delegatorSystemID;
   }
   response.setFlags();
   return response;

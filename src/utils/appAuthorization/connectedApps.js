@@ -5,6 +5,7 @@ import {loadAuthorizationCredentials} from './credentials';
 import {authorizationSource, withAuthorizationReadScope} from './controls';
 import {assertAuthorizationContext, loadAuthorizationJobs} from './jobs';
 import {STORAGE_ACCESS_STATE} from './constants';
+import {authorizationStorageOwnerKey} from './reviewSelections';
 import {
   inspectAuthorizationStorageAccess,
   listAuthorizationStorageAccess,
@@ -48,20 +49,34 @@ export const loadConnectedApps = async (identities, context) => {
     jobs = Object.values(await loadAuthorizationJobs(context))
       .filter(job => job.network === context.network)
       .map(job => {
-        const systemID = job.systemId || job.selectedIdentity?.systemID;
+        const delegateSystemID = job.systemId;
+        const partialStorage = job.grantConfirmed || job.giftConfirmed
+          ? []
+          : (job.authorizationPlan?.foreignStorageUpdates || [])
+              .filter(
+                batch =>
+                  job.transactions?.[`storage-${batch.systemID}`] &&
+                  job.managedStorageSystems?.includes(batch.systemID),
+              )
+              .flatMap(batch =>
+                batch.updates.map(update => `${batch.systemID}:${update.identityID}`),
+              );
         return {
+          id: job.id,
+          partialStorage,
           users: [job.selectedIdentity, ...(job.targets?.users || [])]
             .filter(Boolean)
             .map(({identityID, systemID}) => ({identityID, systemID})),
           appID: job.appId || job.targets?.appID,
-          systemID,
+          appSystemID: job.appSystemId || job.targets?.appSystemID,
+          delegateSystemID,
           grantIDs: job.grantID ? [job.grantID] : job.targets?.grantIDs || [],
           storage: [
             ...(job.storageBindings || []),
             ...(job.targets?.storage || []),
           ].map(binding => ({
             storageID: binding.storageID,
-            storageSystemID: binding.storageSystemID || systemID,
+            storageSystemID: binding.storageSystemID ?? delegateSystemID,
           })),
         };
       });
@@ -146,13 +161,17 @@ export const loadConnectedApps = async (identities, context) => {
           });
           continue;
         }
-        const systemID = record.getSystemID(view.rootSystemID);
-        const app = appGroup(identities.appID, systemID);
+        const systemID = record.getDelegateSystemID(view.rootSystemID);
+        const app = appGroup(
+          identities.appID,
+          record.getDelegatorSystemID(view.rootSystemID),
+        );
         const key = `${systemID}:${identities.delegateID}`;
         if (!app.instances.has(key))
           app.instances.set(key, {
             key,
             delegateID: identities.delegateID,
+            systemID,
             users: new Map(),
           });
         app.instances.get(key).users.set(identityKey(user), user);
@@ -174,13 +193,15 @@ export const loadConnectedApps = async (identities, context) => {
                   owner.identityID === user.identityID &&
                   owner.systemID === user.systemID,
               ) &&
-              job.systemID === (binding.appSystemID ?? user.systemID) &&
+              job.delegateSystemID === user.systemID &&
+              (!binding.appSystemID || job.appSystemID === binding.appSystemID) &&
               job.grantIDs.includes(binding.grantID) &&
+              job.appSystemID &&
               job.appID,
           );
           const associations = new Map(
             matches.map(job => {
-              const app = {appID: job.appID, systemID: job.systemID};
+              const app = {appID: job.appID, systemID: job.appSystemID};
               return [`${app.systemID}:${app.appID}`, app];
             }),
           );
@@ -212,17 +233,17 @@ export const loadConnectedApps = async (identities, context) => {
   // identify its app; history never creates an active approval or instance.
   for (const identity of identities.filter(item => item.isStorage)) {
     const row = storageRow(identity.identityID, identity.systemID);
-    const localOwners = [...users.values()].filter(
-      user =>
-        user.systemID === identity.systemID &&
-        identity.userIdentityIDs?.includes(user.identityID),
-    );
+    const hasLocalOwner = user =>
+      identity.userIdentityIDs?.includes(
+        authorizationStorageOwnerKey(user, identity.systemID),
+      );
+    const localOwners = [...users.values()].filter(hasLocalOwner);
     for (const owner of localOwners) row.users.set(identityKey(owner), owner);
 
     for (const job of jobs) {
       if (
         !job.appID ||
-        job.systemID !== identity.systemID ||
+        !job.appSystemID ||
         !job.storage.some(
           binding =>
             binding.storageID === identity.identityID &&
@@ -231,17 +252,40 @@ export const loadConnectedApps = async (identities, context) => {
       )
         continue;
 
+      // The remote signing-key change can confirm before the local grant
+      // transfers or links U. Match both the confirmed change and the local
+      // registry owner so the wallet can take back S in that interval.
+      if (job.partialStorage.includes(row.key)) {
+        const missingOwner = job.users.find(
+          owner =>
+            owner.systemID === job.delegateSystemID &&
+            !users.has(identityKey(owner)) &&
+            hasLocalOwner(owner),
+        );
+        if (missingOwner) {
+          row.users.set(identityKey(missingOwner), {
+            ...missingOwner,
+            title: identityLabel(missingOwner.identityID),
+          });
+          row.partialAuthorizationJobIds = [
+            ...(row.partialAuthorizationJobIds || []),
+            job.id,
+          ];
+          assignStorage(row, job.appID, job.appSystemID);
+          continue;
+        }
+      }
+
       const owners = job.users.filter(
         owner =>
-          owner.systemID === identity.systemID &&
+          owner.systemID === job.delegateSystemID &&
           users.has(identityKey(owner)) &&
-          (!identity.userIdentityIDs?.length ||
-            identity.userIdentityIDs.includes(owner.identityID)),
+          (!identity.userIdentityIDs?.length || hasLocalOwner(owner)),
       );
       if (!owners.length) continue;
       // History can label S without establishing a current managing user.
       // Only local ownership associations or portable records enable actions.
-      const app = assignStorage(row, job.appID, job.systemID);
+      const app = assignStorage(row, job.appID, job.appSystemID);
       if (owners.some(owner => unreadUsers.has(identityKey(owner))))
         app.approvalUnknown = true;
     }
@@ -270,24 +314,22 @@ export const loadConnectedApps = async (identities, context) => {
 
   // Resolve display names together, sharing overlapping lookups within each
   // system. Failures keep recognizable address labels and never change access.
-  const systems = new Set([
-    ...[...apps.values()].map(app => app.systemID),
-    ...[...storageRows.values()].map(storage => storage.storageSystemID),
-  ]);
+  const addressesBySystem = new Map();
+  const includeAddress = (systemID, address) => {
+    if (!addressesBySystem.has(systemID))
+      addressesBySystem.set(systemID, new Set());
+    addressesBySystem.get(systemID).add(address);
+  };
+  for (const app of apps.values()) {
+    includeAddress(app.systemID, app.appID);
+    for (const instance of app.instances.values())
+      includeAddress(instance.systemID, instance.delegateID);
+  }
+  for (const storage of storageRows.values())
+    includeAddress(storage.storageSystemID, storage.storageID);
   await Promise.all(
-    [...systems].map(async systemID => {
-      const groups = [...apps.values()].filter(
-        app => app.systemID === systemID,
-      );
-      const addresses = groups.flatMap(app => [
-        app.appID,
-        ...[...app.instances.values()].map(instance => instance.delegateID),
-      ]);
-      addresses.push(
-        ...[...storageRows.values()]
-          .filter(storage => storage.storageSystemID === systemID)
-          .map(storage => storage.storageID),
-      );
+    [...addressesBySystem].map(async ([systemID, included]) => {
+      const addresses = [...included];
       const names = namesBySystem.get(systemID) || {};
       try {
         await getFriendlyNameMap(
@@ -334,7 +376,11 @@ export const loadConnectedApps = async (identities, context) => {
           instances: [...app.instances.values()]
             .map(instance => ({
               ...instance,
-              title: identityLabel(instance.delegateID, names, 'App instance'),
+              title: identityLabel(
+                instance.delegateID,
+                namesBySystem.get(instance.systemID),
+                'App instance',
+              ),
               users: [...instance.users.values()].sort(sortByTitle),
             }))
             .sort(sortByTitle),

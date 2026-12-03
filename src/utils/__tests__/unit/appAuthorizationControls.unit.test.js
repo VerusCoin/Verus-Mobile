@@ -315,6 +315,23 @@ it('accepts replacement wallet keys and current R/C without rewriting the storag
   expect(mockGetIdentity).toHaveBeenCalledWith(recoveryID, undefined);
 });
 
+it('rejects remote storage when its RPC reports a different chain before opening any wallet key', async () => {
+  const remoteSystem = toIAddress('storage-chain', 'VRSC');
+  const binding = new AuthorizationStorageBindingCredential({
+    ...storageBinding.data, storageSystemID: remoteSystem,
+  });
+  const local = authorizationSource(systemID);
+  const context = {
+    authorizationSources: new Map([
+      [systemID, local],
+      [remoteSystem, {...local, systemID: remoteSystem}],
+    ]),
+  };
+  await expect(assertAuthorizationStorageControl(binding, delegateKeys, context, systemID))
+    .rejects.toThrow('specified system');
+  expect(mockGetPrivateKey).not.toHaveBeenCalled();
+});
+
 it.each([
   'missing wallet key',
   'delegate key only',

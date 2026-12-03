@@ -210,6 +210,16 @@ export const authorizationSource = (systemID, context = {}) => {
   return source;
 };
 
+export const authorizationRelatedSource = (systemID, referenceSource, context) => {
+  const source =
+    systemID === referenceSource.systemID
+      ? referenceSource
+      : authorizationSource(systemID, context);
+  if (source.rootSystemID !== referenceSource.rootSystemID)
+    throw new Error('The identity is on a different network.');
+  return source;
+};
+
 const sameRevision = (left, right) =>
   left.txid === right.txid &&
   left.vout === right.vout &&
@@ -431,8 +441,22 @@ export const assertAuthorizationStorageControl = async (
   const context = authorizationContext(requestContext);
   const systemID = binding.getSystemID(defaultSystemID);
   const {storageID: identityID} = binding.data;
-  const source = authorizationSource(systemID, context);
-  const current = await loadIdentityRevision(source, {identityID, systemID});
+  const delegateSource = authorizationSource(defaultSystemID ?? systemID, context);
+  const source = authorizationRelatedSource(systemID, delegateSource, context);
+  const remoteStorage = systemID !== delegateSource.systemID;
+  const [current, tip] = await Promise.all([
+    loadIdentityRevision(source, {identityID, systemID}),
+    remoteStorage ? source.rpc.getInfo() : undefined,
+  ]);
+  if (
+    remoteStorage &&
+    (tip?.error ||
+      tip?.result?.chainid !== systemID ||
+      !Number.isSafeInteger(tip.result.blocks) ||
+      current.blockheight > tip.result.blocks)
+  ) {
+    throw new Error('Unable to verify the storage identity on its specified system.');
+  }
   context.assertActive();
 
   if (

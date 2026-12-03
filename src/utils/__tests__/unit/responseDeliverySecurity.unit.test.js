@@ -1,4 +1,7 @@
 import {
+  AppAuthorizationOutcome,
+  AppAuthorizationResponseDetails,
+  AppAuthorizationResponseOrdinalVDXFObject,
   AppEncryptionResponseDetails,
   AppEncryptionResponseOrdinalVDXFObject,
   DataDescriptor,
@@ -12,6 +15,14 @@ import {
 } from '../../deeplink/genericResponse/responseDeliverySecurity';
 
 describe('generic response delivery security', () => {
+  it.each([AppAuthorizationOutcome.SUCCESS, AppAuthorizationOutcome.REJECTED, AppAuthorizationOutcome.FAILED])(
+    'requires encryption for authorization outcome %s even without channel keys', outcome => {
+      const detail = new AppAuthorizationResponseOrdinalVDXFObject({
+        data: new AppAuthorizationResponseDetails({outcome}),
+      });
+      expect(() => assertNoPlaintextAppEncryptionResponse({details: [detail]})).toThrow('must be encrypted');
+    },
+  );
   it.each([false, true])('rejects plaintext app encryption responses with spending key %s', returnESK => {
     const detail = new AppEncryptionResponseOrdinalVDXFObject({
       data: new AppEncryptionResponseDetails({

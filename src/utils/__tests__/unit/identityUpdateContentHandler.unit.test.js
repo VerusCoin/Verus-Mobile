@@ -125,6 +125,7 @@ describe('identity update content history for review', () => {
     const appID = toIAddress('app', 'VRSC');
     const request = makeRequest();
     request.hasAppOrDelegatorID = () => true;
+    request.getDelegatorSystemID = () => SYSTEM_ID;
     request.appOrDelegatorID = CompactIAddressObject.fromAddress(appID);
     getIdentity.mockImplementation(async (_, id) => ({result: id === SUBJECT_ID
       ? subjectIdentity

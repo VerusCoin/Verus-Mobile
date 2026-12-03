@@ -67,7 +67,7 @@ const {
 } = require('../../appAuthorization/delegatedOperations');
 const systemID = toIAddress('VRSC', 'VRSC');
 const user = {identityID: toIAddress('user', 'VRSC'), systemID};
-const makeRequest = () => {
+const makeRequest = delegatorSystemID => {
   const request = new GenericRequest({
     createdAt: new BigNumber(100),
     salt: Buffer.alloc(32, 1),
@@ -79,6 +79,7 @@ const makeRequest = () => {
     appOrDelegatorID: CompactIAddressObject.fromAddress(
       toIAddress('app', 'VRSC'),
     ),
+    delegatorSystemID,
     signature: new VerifiableSignatureData({
       version: VerifiableSignatureData.DEFAULT_VERSION,
       systemID: CompactIAddressObject.fromAddress(systemID),
@@ -122,6 +123,8 @@ const signedResponse = (request, details) => {
     details,
     requestHash: request.getRawDataSha256(),
     appOrDelegatorID: request.appOrDelegatorID,
+    delegatorSystemID: request.delegatorSystemID,
+    requestDelegateSystemID: request.signature.systemID.toIAddress(),
     createdAt: new BigNumber(101),
     signature: new VerifiableSignatureData({
       version: VerifiableSignatureData.DEFAULT_VERSION,
@@ -160,6 +163,22 @@ it('allows one concurrent execution of a step and later distinct steps in the sa
   await expect(
     reserveDelegatedExecution(request, user, 'response'),
   ).resolves.toBeDefined();
+});
+
+it('retains the remote delegator chain in a response and rejects the same app address on another chain', async () => {
+  const remoteSystem = toIAddress('app-chain', 'VRSC');
+  const request = makeRequest(remoteSystem);
+  const response = signedResponse(request, [encryptedResult().responseDetail]);
+  await reserveDelegatedExecution(request, user, 'response');
+  response.delegatorSystemID = undefined;
+  response.setFlags();
+  await expect(saveDelegatedResponse(request, user, response)).rejects.toThrow(/does not match/);
+  response.delegatorSystemID = remoteSystem;
+  response.setFlags();
+  await saveDelegatedResponse(request, user, response);
+  const restored = await loadDelegatedResponse(request, user);
+  expect(restored.getDelegatorSystemID()).toBe(remoteSystem);
+  expect(restored.toBuffer()).toEqual(response.toBuffer());
 });
 
 it('rejects a newly scanned copy and a changed selected user even for another step', async () => {

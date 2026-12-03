@@ -157,9 +157,9 @@ it.each([
   expect(() => validateAppAuthorizationRequestVDXFObject(invalid, 1)).toThrow();
 });
 
-it('includes encryption by default while keeping the complete request private', async () => {
-  const original = request();
-  expect(original.details).toHaveLength(3);
+it.each([2, 3])('admits and privately retains an authorization with %i details', async count => {
+  const original = request(count === 2 ? {appEncryption: false} : {});
+  expect(original.details).toHaveLength(count);
   expect(
     original.details[1].data.version.eq(
       AppAuthorizationRequestDetails.VERSION_CURRENT,
@@ -182,9 +182,15 @@ it('includes encryption by default while keeping the complete request private', 
   );
 });
 
+it.each([2, 3])('requires an envelope response recipient for an authorization with %i details', count => {
+  const invalid = request(count === 2 ? {appEncryption: false} : {});
+  invalid.encryptResponseToAddress = undefined;
+  invalid.flags = invalid.flags.xor(GenericRequest.FLAG_HAS_ENCRYPT_RESPONSE_TO_ADDRESS);
+  expect(() => validateAppAuthorizationRequestVDXFObject(invalid, 1)).toThrow('encrypted response recipient');
+});
+
 it.each([
   'unsupported version',
-  'missing channel',
   'duplicate channel',
   'wrong ID',
   'wrong recipient',
@@ -197,7 +203,6 @@ it.each([
     if (mutation === 'unsupported version')
       invalid.details[1].data.version =
         AppAuthorizationRequestDetails.VERSION_CURRENT.addn(1);
-    if (mutation === 'missing channel') invalid.details.pop();
     if (mutation === 'duplicate channel')
       invalid.details.push(invalid.details[2]);
     if (mutation === 'wrong ID')

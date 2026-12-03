@@ -1,5 +1,6 @@
 let mockView;
 let mockJob;
+let mockPartial;
 let mockServiceData;
 const mockContext = {sessionScope: {accountHash: 'alice'}};
 const mockLoadCredentials = jest.fn();
@@ -7,6 +8,8 @@ const mockLoadIdentity = jest.fn();
 const mockIndependent = jest.fn();
 const mockInspectControl = jest.fn();
 const mockConfirm = jest.fn();
+const mockCancelPartial = jest.fn();
+jest.mock('../../appAuthorization/workflow', () => ({cancelAuthorization: (...args) => mockCancelPartial(...args)}));
 const mockSubmit = jest.fn();
 const mockCurrent = jest.fn();
 const mockBuildRemovals = jest.fn();
@@ -51,7 +54,7 @@ jest.mock('../../appAuthorization/controls', () => ({
   assertIndependentIdentityControl: (...args) => mockIndependent(...args),
   inspectIndependentIdentityControl: (...args) => mockInspectControl(...args),
   authorizationSource: systemID => ({
-    systemID,
+    systemID, rpc: {getInfo: async () => ({result: {chainid: systemID}})},
     coin: {id: 'VRSC', testnet: false},
   }),
   authorizationContext: options => options || mockContext,
@@ -64,6 +67,7 @@ jest.mock('../../appAuthorization/transactions', () => ({
 jest.mock('../../appAuthorization/jobs', () => ({
   AUTHORIZATION_STATUS: {
     COMPLETE: 'complete',
+    CANCELLED: 'cancelled',
     WAITING_FOR_REMOVAL: 'waiting_for_removal_confirmation',
     READY: 'ready_for_authorization',
   },
@@ -73,12 +77,13 @@ jest.mock('../../appAuthorization/jobs', () => ({
       .requireActual('../../appAuthorization/jobs')
       .authorizationMaintenanceUsers(...args),
   captureAuthorizationContext: options => options || mockContext,
+  findPendingStorageRemoval: async () => mockJob?.removalReceiptKeys?.length > 1 ? mockJob : undefined,
   createAuthorizationMaintenanceJob: async (user, targets) => {
     if (!mockJob)
       mockJob = {id: 'maintenance', selectedIdentity: user, targets};
     return mockJob;
   },
-  getAuthorizationJob: async () => mockJob,
+  getAuthorizationJob: async id => id === 'partial' ? mockPartial : mockJob,
   summarizeAuthorizationJob: job => ({id: job.id, status: job.status}),
   updateAuthorizationJob: async (_id, update) => {
     mockJob =
@@ -145,7 +150,7 @@ const grantRecord = (grantID, bindings) =>
       version: AuthorizationCredential.VERSION_CURRENT,
       flags: AuthorizationCredential.FLAG_CONTAINS_STORAGE_BINDINGS,
       grantID,
-      signingSystemID: systemID,
+      delegateSystemID: systemID,
       delegateRevision: {txid: 'aa'.repeat(32), vout: 0},
       delegatorRevision: {txid: 'bb'.repeat(32), vout: 0},
       storageManifestHash: deriveAppAuthorizationStorageManifest(
@@ -263,13 +268,13 @@ test('does not rewrite root defaults, explicit systems, or bindings already bein
   expect(preserveInheritedStorageSystems(mockView, [grant]).records).toEqual([]);
 
   delete binding.record.data.storageSystemID;
-  delete grant.record.data.signingSystemID;
+  delete grant.record.data.delegateSystemID;
   expect(preserveInheritedStorageSystems(mockView, [grant])).toEqual({
     entries: [grant],
     records: [],
   });
 
-  grant.record.data.signingSystemID = systemID;
+  grant.record.data.delegateSystemID = systemID;
   expect(preserveInheritedStorageSystems(mockView, [grant, binding])).toEqual({
     entries: [grant, binding],
     records: [],
@@ -293,7 +298,7 @@ test('preserves inherited storage while revoking incomplete grants but rejects a
   ).toHaveLength(1);
 
   const conflicting = grantRecord(firstGrant, [binding.record, missing.record]);
-  conflicting.record.data.signingSystemID = rootSystemID;
+  conflicting.record.data.delegateSystemID = rootSystemID;
   mockView.grants.push(conflicting);
   expect(() =>
     preserveInheritedStorageSystems(mockView, [grant, conflicting]),
@@ -490,24 +495,20 @@ test('removes one storage identity and every selected user’s affected records 
   expect(mockWriteService).not.toHaveBeenCalled();
 });
 
-test('rejects cross-chain source identities before reading or submitting a removal', async () => {
-  await expect(
-    removeAuthorizationStorageAccess(
-      user,
-      {storageIDs: [storageID]},
-      {
-        ...mockContext,
-        relatedUsers: [
-          {
-            ...user,
-            systemID: toBase58Check(Buffer.alloc(20, 8), I_ADDR_VERSION),
-          },
-        ],
-      },
-    ),
-  ).rejects.toThrow('same network');
-  expect(mockLoadCredentials).not.toHaveBeenCalled();
-  expect(mockSubmit).not.toHaveBeenCalled();
+test('removes remote storage keys and local app credentials on their respective systems', async () => {
+  const remote = toBase58Check(Buffer.alloc(20, 8), I_ADDR_VERSION);
+  for (const {record} of mockView.storageBindings) record.data.storageSystemID = remote;
+  await removeAuthorizationStorageAccess(user, {storageIDs: [{storageID, storageSystemID: remote}]});
+  expect(mockSubmit.mock.calls.map(([, options]) =>
+    [options.systemID, options.updates.map(item => item.identityID)]))
+    .toEqual([[remote, [storageID]], [systemID, [user.identityID]]]);
+  expect(mockSubmit.mock.calls[0][1].changeAddress).toBe(addr(userKeyID));
+  expect(mockJob.removalReceiptKeys).toEqual([`storage-management-${remote}`, 'storage-management']);
+  // Confirmation of the delegate-chain update alone cannot reclaim S.
+  delete mockJob.transactions[`storage-management-${remote}`];
+  mockConfirm.mockResolvedValue(true);
+  expect((await reconcileStorageRemoval(mockJob)).status).toBe('waiting_for_removal_confirmation');
+  expect(mockWriteService).not.toHaveBeenCalled();
 });
 
 test('storage cleanup keeps full recovery control checks before any update', async () => {
@@ -927,6 +928,48 @@ test('retained removal targets identify the current storage revision for safe re
   await removeAuthorizationStorageAccess(user, {storageIDs: [storageID]});
 
   expect(mockJob.targets.retainedRevisions).toEqual([
-    {storageID, txid: 'storage-tx', vout: 0},
+    {storageID, storageSystemID: systemID, txid: 'storage-tx', vout: 0},
   ]);
+});
+
+test('reclaims confirmed remote storage before a donated user is acquired without opening that user’s credentials', async () => {
+  const remote = rootSystemID;
+  mockServiceData.storage_ids = {VRSC: {[storageID]: {name: 'S', userIdentityIDs: [`${user.systemID}:${user.identityID}`]}}};
+  mockPartial = { selectedIdentity: user, managedStorageSystems: [remote],
+    authorizationPlan: {giftIdentityIDs: [user.identityID], foreignStorageUpdates: [{systemID: remote, updates: [{identityID: storageID}]}]},
+    transactions: {[`storage-${remote}`]: {txid: 'confirmed-setup'}},
+  };
+  mockConfirm.mockImplementation(async receipt => receipt.txid === 'confirmed-setup');
+  const action = () => removeAuthorizationStorageAccess(user, {storageIDs: [{storageID, storageSystemID: remote}]},
+    {...mockContext, partialAuthorizationJobIds: ['partial']});
+  expect(await action()).toMatchObject({pending: true});
+  expect(mockLoadCredentials).not.toHaveBeenCalled();
+  expect(mockSubmit.mock.calls[0][1]).toMatchObject({
+    systemID: remote, updates: [expect.objectContaining({identityID: storageID})], signingIdentities: [],
+  });
+  mockPartial.transactions.grant = {txid: 'pending-gift'};
+  await mockSubmit.mock.calls[0][1].beforeSend();
+  expect(mockCancelPartial).toHaveBeenCalledWith('partial', user, expect.anything());
+  mockConfirm.mockResolvedValue(true);
+  await expect(mockSubmit.mock.calls[0][1].beforeSend()).rejects.toThrow('Gift ownership changed');
+});
+
+test('resumes an interrupted multi-system removal with its original receipt and affected grants', async () => {
+  const remote = rootSystemID;
+  mockServiceData.storage_ids = {VRSC: {[storageID]: {name: 'S', userIdentityIDs: [`${user.systemID}:${user.identityID}`]}}};
+  for (const {record} of mockView.storageBindings) record.data.storageSystemID = remote;
+  const submit = mockSubmit.getMockImplementation();
+  const selectors = {storageIDs: [{storageID, storageSystemID: remote}]};
+  mockSubmit.mockImplementationOnce(async (jobId, options) => {
+    Object.assign(mockJob, options.jobChanges);
+    return submit(jobId, options);
+  }).mockRejectedValueOnce(new Error('Fee declined'));
+  await expect(removeAuthorizationStorageAccess(user, selectors)).rejects.toThrow('Fee declined');
+  const before = mockJob.targets;
+  mockLoadIdentity.mockResolvedValue(identity([userKeyID]));
+  mockConfirm.mockImplementation(async receipt => receipt.systemId === remote);
+  await removeAuthorizationStorageAccess(user, selectors);
+  expect(mockJob.targets).toBe(before);
+  expect(mockJob.removalReceiptKeys).toEqual([`storage-management-${remote}`, 'storage-management']);
+  expect(mockSubmit.mock.calls.at(-1)[1].updates.map(update => update.identityID)).toEqual([user.identityID]);
 });

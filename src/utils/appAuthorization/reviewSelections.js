@@ -4,11 +4,17 @@ import {
   verifyAppAuthorizationStorageManifest,
 } from 'verus-typescript-primitives';
 
+export const authorizationStorageOwnerKey = (user, storageSystemID) =>
+  user.systemID === storageSystemID
+    ? user.identityID
+    : `${user.systemID}:${user.identityID}`;
+
 /** Reuse an app's complete portable storage arrangement for this user identity. */
 export const getExistingAuthorizationStorageBindings = (
   view,
   appID,
   systemID,
+  appSystemID = systemID,
 ) => {
   let existing = [];
   let selectedIDs;
@@ -16,8 +22,8 @@ export const getExistingAuthorizationStorageBindings = (
 
   for (const {record: grant, identities} of view.grants) {
     const data = grant.data;
-    const signingSystemID = grant.getSystemID(view.rootSystemID);
-    if (signingSystemID !== systemID) continue;
+    const delegateSystemID = grant.getDelegateSystemID(view.rootSystemID);
+    if (grant.getDelegatorSystemID(view.rootSystemID) !== appSystemID) continue;
     if (!identities) {
       throw new Error(
         'An existing app approval could not be identified. Refresh to load its identity history before selecting storage.',
@@ -30,7 +36,7 @@ export const getExistingAuthorizationStorageBindings = (
       ({record}) => record.data.grantID === data.grantID,
     );
     const payload = JSON.stringify(
-      new AuthorizationCredential({...data, signingSystemID}).toPayload(),
+      new AuthorizationCredential({...data, delegateSystemID}).toPayload(),
     );
     const records = view.storageBindings
       .map(({record}) => record)
@@ -41,7 +47,7 @@ export const getExistingAuthorizationStorageBindings = (
           JSON.stringify(
             new AuthorizationCredential({
               ...record.data,
-              signingSystemID: record.getSystemID(view.rootSystemID),
+              delegateSystemID: record.getDelegateSystemID(view.rootSystemID),
             }).toPayload(),
           ) !== payload,
       ) ||
@@ -57,23 +63,20 @@ export const getExistingAuthorizationStorageBindings = (
         view.storageBindings
           .filter(({record}) => record.data.grantID === data.grantID)
           .map(({record}) => [
-            record.data.storageID,
+            `${record.getSystemID(delegateSystemID)}:${record.data.storageID}`,
             {
               ...record.data,
-              storageSystemID: record.getSystemID(signingSystemID),
+              storageSystemID: record.getSystemID(delegateSystemID),
             },
           ]),
       ).values(),
     ].sort((a, b) => a.relationshipIndex - b.relationshipIndex);
     // An approval made without shared storage leaves the first selection open.
     if (!bindings.length) continue;
-    if (bindings.some(binding => binding.storageSystemID !== systemID)) {
-      throw new Error(
-        'The app’s saved storage is on another network. Review its access in Connected apps.',
-      );
-    }
     const ids = JSON.stringify(
-      bindings.map(binding => binding.storageID).sort(),
+      bindings
+        .map(binding => `${binding.storageSystemID}:${binding.storageID}`)
+        .sort(),
     );
     if (selectedIDs && selectedIDs !== ids) {
       throw new Error(
@@ -98,11 +101,18 @@ export const getAuthorizationSelectionDefaults = (review, gift, identities) => {
         .map(offer => offer.identityID),
     ),
   ];
-  const storageIDs = roleIDs(AppAuthorizationOfferRole.STORAGE);
+  const storageOffers = offers.filter(
+    offer => offer.role === AppAuthorizationOfferRole.STORAGE,
+  );
+  const localStorage = storageOffers.filter(
+    offer => (offer.systemID || review.systemId) === review.systemId,
+  );
   const excludedAuthorities = new Set([
-    review.appId,
+    ...(review.appSystemId && review.appSystemId !== review.systemId
+      ? []
+      : [review.appId]),
     review.delegateId,
-    ...storageIDs,
+    ...localStorage.map(offer => offer.identityID),
     ...identities
       .filter(
         identity => identity.systemID === review.systemId && identity.isStorage,
@@ -111,9 +121,13 @@ export const getAuthorizationSelectionDefaults = (review, gift, identities) => {
     ...(gift?.identities || [])
       .filter(
         identity =>
-          identity.systemId !== review.systemId || identity.unsupportedReason,
+          identity.systemId === review.systemId && identity.unsupportedReason,
       )
       .map(identity => identity.identityAddress),
+  ]);
+  const excludedUsers = new Set([
+    ...excludedAuthorities,
+    ...storageOffers.map(offer => offer.identityID),
   ]);
   const authorities = roleIDs(AppAuthorizationOfferRole.AUTHORITY);
   let userID = review.requestedUserID;
@@ -127,7 +141,7 @@ export const getAuthorizationSelectionDefaults = (review, gift, identities) => {
       identity =>
         identity.systemId === review.systemId &&
         !identity.unsupportedReason &&
-        !excludedAuthorities.has(identity.identityAddress),
+        !excludedUsers.has(identity.identityAddress),
     );
     const giftedIDs = [...new Set(gifted.map(item => item.identityAddress))];
 
@@ -144,7 +158,7 @@ export const getAuthorizationSelectionDefaults = (review, gift, identities) => {
         identity =>
           identity.systemID === review.systemId &&
           !identity.isStorage &&
-          !excludedAuthorities.has(identity.identityID),
+          !excludedUsers.has(identity.identityID),
       );
       const linkedIDs = [...new Set(linked.map(item => item.identityID))];
       if (linkedIDs.length === 1) userID = linkedIDs[0];
@@ -153,10 +167,14 @@ export const getAuthorizationSelectionDefaults = (review, gift, identities) => {
 
   return {
     user:
-      userID && !excludedAuthorities.has(userID)
+      userID && !excludedUsers.has(userID)
         ? {identityID: userID, systemID: review.systemId}
         : null,
-    storageID: storageIDs.length === 1 ? storageIDs[0] : null,
+    storageID: storageOffers.length === 1 ? storageOffers[0].identityID : null,
+    storageSystemID:
+      storageOffers.length === 1
+        ? storageOffers[0].systemID || review.systemId
+        : null,
     // Keep invalid/ambiguous explicit offers from silently becoming a fallback
     // to U. The role remains unset until a valid independent choice is made.
     revocationIDs: roleIDs(AppAuthorizationOfferRole.REVOCATION).map(

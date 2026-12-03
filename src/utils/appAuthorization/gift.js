@@ -223,8 +223,13 @@ export const giftWalletBinding = (plan, account) => {
 export const assertStorageRoles = (storageBindings, selectedIdentity) => {
   const seen = new Set();
   for (const binding of storageBindings) {
+    const systemID = binding.storageSystemID || selectedIdentity.systemID;
+    const key = `${systemID}:${binding.storageID}`;
     if (
-      seen.has(binding.storageID) ||
+      !binding.storageID ||
+      !binding.revocationID ||
+      !binding.recoveryID ||
+      seen.has(key) ||
       binding.storageID === selectedIdentity.identityID ||
       binding.storageID === binding.revocationID ||
       binding.storageID === binding.recoveryID
@@ -233,10 +238,15 @@ export const assertStorageRoles = (storageBindings, selectedIdentity) => {
         'Each storage identity must be distinct from the independent user and recovery authorities.',
       );
     }
-    seen.add(binding.storageID);
+    seen.add(key);
   }
   for (const binding of storageBindings) {
-    if (seen.has(binding.revocationID) || seen.has(binding.recoveryID)) {
+    const systemID = binding.storageSystemID || selectedIdentity.systemID;
+    if (
+      [binding.revocationID, binding.recoveryID].some(id =>
+        seen.has(`${systemID}:${id}`),
+      )
+    ) {
       throw new Error(
         'A shared storage identity cannot be an independent authority for another storage identity.',
       );

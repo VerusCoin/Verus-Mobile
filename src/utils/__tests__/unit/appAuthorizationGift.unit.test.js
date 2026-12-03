@@ -87,6 +87,9 @@ jest.mock('../../appAuthorization/controls', () => ({
     systemID,
     coin: {id: 'VRSC', testnet: false},
   }),
+  authorizationRelatedSource: systemID => ({
+    systemID, rpc: {getInfo: async () => ({result: {chainid: systemID}})},
+  }),
   walletAuthorizationKeys: (...args) => mockWalletKeys(...args),
   withAuthorizationReadScope: (...args) => mockReadScope(...args),
 }));
@@ -633,7 +636,7 @@ test('enforces a saved app storage selection in the transaction planner and uses
     version: AuthorizationCredential.VERSION_CURRENT,
     flags: AuthorizationCredential.FLAG_CONTAINS_STORAGE_BINDINGS,
     grantID,
-    signingSystemID: mockJob.systemId,
+    delegateSystemID: mockJob.systemId,
     delegateRevision,
     delegatorRevision: delegateRevision,
     storageManifestHash: deriveAppAuthorizationStorageManifest([binding]),
@@ -966,4 +969,42 @@ test('gift confirmation retries a failed wallet-card rebuild without marking rec
     userIdentityLinked: true,
   });
   expect(refreshLinkedIdentityWallet).toHaveBeenCalledTimes(2);
+});
+
+test('plans and rechecks independent updates for the same storage address on two systems', async () => {
+  const f = authorizationFixture();
+  const remote = f.ids[2];
+  const storageID = f.ids[1];
+  mockJob.hasGift = false;
+  const localSystemID = mockJob.systemId;
+  const localIdentity = f.original.get(storageID);
+  const remoteIdentity = {...localIdentity, txid: 'remote-before', identity: {...localIdentity.identity}};
+  for (const current of [...f.original.values(), remoteIdentity]) {
+    current.identity.primaryaddresses = [userAddress];
+    current.identity.revocationauthority = f.ids[0];
+    current.identity.recoveryauthority = f.ids[0];
+  }
+  mockLoadIdentity.mockImplementation(async (source, user) => {
+    expect(source.systemID).toBe(user.systemID);
+    return user.systemID === remote && user.identityID === storageID ? remoteIdentity : f.original.get(user.identityID);
+  });
+  const local = {...f.selection.storageBindings[0], storageSystemID: localSystemID};
+  const foreign = {...local, storageSystemID: remote};
+  const plan = await prepareAuthorizationPlan(mockJob, {...f.selection, storageBindings: [local, foreign]}, f.delegate, mockContext);
+  expect(plan.updates.filter(update => update.identityID === storageID)).toHaveLength(1);
+  expect(plan.foreignStorageUpdates).toEqual([expect.objectContaining({
+    systemID: remote, signingKeyIDs: [userKeyID], changeAddress: userAddress,
+    updates: [expect.objectContaining({identityID: storageID, reviewedRevision: expect.objectContaining({txid: 'remote-before'})})],
+  })]);
+  mockJob.authorizationPlan = plan;
+  mockJob.storageBindings = plan.storageBindings;
+  const batch = plan.foreignStorageUpdates[0];
+  await expect(assertAuthorizationPlanCurrent(mockJob, mockContext, remote)).resolves.toBeUndefined();
+  await expect(assertAuthorizationPlanCurrent(mockJob, mockContext)).rejects.toThrow('changed');
+  mockJob.transactions = {[`storage-${remote}`]: {txid: 'remote-update'}};
+  remoteIdentity.txid = 'remote-update';
+  await expect(assertAuthorizationPlanCurrent(mockJob, mockContext)).rejects.toThrow('reviewed storage update');
+  Object.assign(remoteIdentity.identity, batch.updates[0].changes);
+  remoteIdentity.txid = 'later-app-content-write';
+  await expect(assertAuthorizationPlanCurrent(mockJob, mockContext)).resolves.toBeUndefined();
 });

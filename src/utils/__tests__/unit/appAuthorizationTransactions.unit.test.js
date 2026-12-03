@@ -385,6 +385,39 @@ test('combined storage and approval removal presents one removal fee review', as
   });
 });
 
+test('retries evicted storage transactions with their original signed bytes and funding approval', async () => {
+  const {getTransaction} = require('../../api/channels/vrpc/callCreators');
+  const {
+    broadcastPendingTransactions,
+  } = require('../../spendableKey/durableBroadcast');
+  const saved = {
+    rawTx,
+    txid,
+    systemId: 'chain',
+    status: 'submitted',
+    fundingApproval: {nativeFee: '10000'},
+  };
+  mockJob.transactions = {'storage-chain': saved};
+  getTransaction.mockResolvedValue({error: {code: -5}});
+  const beforeSend = jest.fn();
+  await submitAuthorizationIdentityUpdate('job', {
+    ...user,
+    receiptKey: 'storage-chain',
+    beforeSend,
+  });
+  expect(broadcastPendingTransactions).toHaveBeenCalledWith(
+    expect.objectContaining({
+      pendingBroadcast: expect.objectContaining({
+        transactions: [{...saved, status: 'prepared'}],
+      }),
+      beforeSend,
+      resumeSavedTransactions: true,
+    }),
+  );
+  expect(mockOpenKeys).not.toHaveBeenCalled();
+  expect(mockSign).not.toHaveBeenCalled();
+});
+
 test('authorization retry reuses its saved bytes and never reconstructs or reopens donor keys', async () => {
   mockJob.transactions = {
     grant: {

@@ -90,6 +90,7 @@ const request = (scope = null) => ({
   isSigned: () => true,
   isTestnet: () => false,
   hasAppOrDelegatorID: () => scope != null,
+  getDelegatorSystemID: () => systemID,
   appOrDelegatorID: {toIAddress: () => scope},
   signature: {
     identityID: {toIAddress: () => signerID},

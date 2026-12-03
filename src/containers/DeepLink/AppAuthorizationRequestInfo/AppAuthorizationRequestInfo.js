@@ -71,6 +71,7 @@ const STATUS_LABELS = {
   [AUTHORIZATION_STATUS.RECEIVED]: 'Review authorization',
   [AUTHORIZATION_STATUS.GIFT_REVIEW]: 'Review the app gift',
   [AUTHORIZATION_STATUS.READY]: 'Ready to authorize',
+  [AUTHORIZATION_STATUS.WAITING_FOR_STORAGE]: 'Waiting for shared storage confirmation',
   [AUTHORIZATION_STATUS.WAITING_FOR_GRANT]:
     'Waiting for authorization confirmation',
   [AUTHORIZATION_STATUS.RESPONSE_READY]: 'Ready to notify the app',
@@ -80,12 +81,13 @@ const STATUS_LABELS = {
 };
 
 const FINAL_STAGES = new Set([
+  AUTHORIZATION_STATUS.WAITING_FOR_STORAGE,
   AUTHORIZATION_STATUS.WAITING_FOR_GRANT,
   AUTHORIZATION_STATUS.RESPONSE_READY,
   AUTHORIZATION_STATUS.COMPLETE,
 ]);
 
-const CONFIRMATION_STAGES = new Set([AUTHORIZATION_STATUS.WAITING_FOR_GRANT]);
+const CONFIRMATION_STAGES = new Set([AUTHORIZATION_STATUS.WAITING_FOR_GRANT, AUTHORIZATION_STATUS.WAITING_FOR_STORAGE]);
 
 export default function AppAuthorizationRequestInfo({route, navigation}) {
   const {jobId} = route.params;
@@ -175,7 +177,11 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
       return previous;
     });
     setStorageBindings(previous => {
-      if (!next.requiresSharedStorage && !next.selectionsLocked) return [];
+      if (!next.requiresSharedStorage && !next.selectionsLocked) {
+        return next.offers?.some(offer => offer.role === AppAuthorizationOfferRole.STORAGE)
+          ? previous
+          : [];
+      }
       if (
         next.selectionsLocked ||
         (!previous.length && !storageEdits.current.structure)
@@ -393,6 +399,9 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
     }
   }, [account, review]);
   const requiresSharedStorage = review?.requiresSharedStorage === true;
+  const optionalStorageOffered = !requiresSharedStorage &&
+    review?.offers?.some(offer => offer.role === AppAuthorizationOfferRole.STORAGE);
+  const usingSharedStorage = requiresSharedStorage || (optionalStorageOffered && storageBindings.length > 0);
   const giftedUser =
     !review?.giftConfirmed &&
     gift?.identities?.some(
@@ -401,7 +410,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
         identity.systemId === selectedIdentity?.systemID,
     );
   const storageLookupRequired =
-    requiresSharedStorage &&
+    usingSharedStorage &&
     !!selectedIdentity &&
     !selectionsLocked &&
     !needsShieldedSetup &&
@@ -434,7 +443,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
       setStorageBindings([]);
       storageEdits.current = {structure: false, fields: []};
     }
-    loadAuthorizationStorageSelection(selectedIdentity, review.appId, context)
+    loadAuthorizationStorageSelection(selectedIdentity, review.appId, context, review.appSystemId || review.systemId)
       .then(bindings => {
         assertAuthorizationContext(context);
         if (!active) return;
@@ -467,7 +476,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
     return () => {
       active = false;
     };
-  }, [context, selectedIdentity, review?.appId, storageLookupPending, loading]);
+  }, [context, selectedIdentity, review?.appId, review?.appSystemId, storageLookupPending, loading]);
   const defaults = useMemo(
     () => review && getAuthorizationSelectionDefaults(review, gift, identities),
     [review, gift, identities],
@@ -488,13 +497,13 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
       : defaults.user || (selectedIsStorage ? null : selectedIdentity);
     setSelectedIdentity(user);
     setStorageBindings(previous => {
-      if (!requiresSharedStorage) return previous.length ? [] : previous;
+      if (!requiresSharedStorage && (!optionalStorageOffered || !previous.length)) return previous;
 
       const bindings =
         !previous.length &&
         defaults.storageID &&
         !storageEdits.current.structure
-          ? [{storageIdentity: defaults.storageID}]
+          ? [{storageIdentity: defaults.storageID, ...(defaults.storageSystemID !== review.systemId ? {storageSystemID: defaults.storageSystemID} : {})}]
           : previous;
       let changed = bindings !== previous;
       const next = bindings.map((binding, index) => {
@@ -508,6 +517,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
           defaults.storageID
         ) {
           updated.storageIdentity = defaults.storageID;
+          if (defaults.storageSystemID !== review.systemId) updated.storageSystemID = defaults.storageSystemID;
           changed = true;
         }
 
@@ -518,8 +528,12 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
           if (edited?.has(field)) continue;
           // Multiple explicit offers remain a choice. With no dedicated
           // offer, the known independent user controls both storage roles.
-          const identityID =
-            candidates.length === 1
+          const foreignAuthorities = identities.filter(item =>
+            item.systemID === updated.storageSystemID && !item.isStorage && item.identityID !== updated.storageIdentity);
+          const foreign = updated.storageSystemID && updated.storageSystemID !== review.systemId;
+          const identityID = foreign
+            ? (foreignAuthorities.length === 1 ? foreignAuthorities[0].identityID : undefined)
+            : candidates.length === 1
               ? candidates[0]
               : candidates.length === 0
               ? user?.identityID
@@ -542,6 +556,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
     defaults,
     identities,
     requiresSharedStorage,
+    optionalStorageOffered,
     selectedIdentity,
     selectionsLocked,
     storageBindings,
@@ -564,7 +579,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
     );
     return (
       linked?.title ||
-      offers.find(item => item.identityID === identityID)?.name ||
+      offers.find(item => item.identityID === identityID && (item.systemID || review.systemId) === systemID)?.name ||
       (gifted?.fullyQualifiedName
         ? convertFqnToDisplayFormat(gifted.fullyQualifiedName)
         : identityID)
@@ -576,21 +591,22 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
   const pickerChoices = useMemo(() => {
     if (!picker) return [];
     const choosingStorage = picker.field === 'storageIdentity';
+    const key = (systemID, identityID) => `${systemID}:${identityID}`;
+    const roleSystemID = picker.field === 'user'
+      ? review.systemId
+      : storageBindings[picker.index]?.storageSystemID || review.systemId;
     const storageIDs = new Set([
-      ...identities
-        .filter(item => item.isStorage && item.systemID === review?.systemId)
-        .map(item => item.identityID),
-      ...offers
-        .filter(offer => offer.role === AppAuthorizationOfferRole.STORAGE)
-        .map(offer => offer.identityID),
-      ...storageBindings.map(binding => binding.storageIdentity),
+      ...identities.filter(item => item.isStorage).map(item => key(item.systemID, item.identityID)),
+      ...offers.filter(item => item.role === AppAuthorizationOfferRole.STORAGE)
+        .map(item => key(item.systemID || review.systemId, item.identityID)),
+      ...storageBindings.map(item => key(item.storageSystemID || review.systemId, item.storageIdentity)),
     ]);
-    const choices = identities.filter(
-      item =>
-        item.systemID === review?.systemId &&
-        (choosingStorage
-          ? item.identityID !== selectedIdentity?.identityID
-          : !item.isStorage && !storageIDs.has(item.identityID)),
+    const userCanSelect = identityID => picker.field !== 'user' ||
+      !storageBindings.some(binding => binding.storageIdentity === identityID);
+    const choices = identities.filter(item =>
+      choosingStorage
+        ? item.identityID !== selectedIdentity?.identityID
+        : item.systemID === roleSystemID && userCanSelect(item.identityID) && !storageIDs.has(key(item.systemID, item.identityID)),
     );
     const roles =
       picker.field === 'user'
@@ -608,27 +624,30 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
           ];
 
     for (const offer of offers) {
+      const systemID = offer.systemID || review.systemId;
+      const id = key(systemID, offer.identityID);
       if (
-        !roles.includes(offer.role) ||
-        (!choosingStorage && storageIDs.has(offer.identityID)) ||
-        choices.some(item => item.identityID === offer.identityID)
+        !roles.includes(offer.role) || !userCanSelect(offer.identityID) ||
+        (!choosingStorage && (roleSystemID !== systemID || storageIDs.has(id))) ||
+        (choosingStorage && offer.identityID === selectedIdentity?.identityID) ||
+        choices.some(item => key(item.systemID, item.identityID) === id)
       )
         continue;
       choices.push({
-        key: offer.identityID,
+        key: id,
         identityID: offer.identityID,
-        systemID: review.systemId,
+        systemID,
         title: offer.name || offer.identityID,
-        description: ROLE_NAMES[offer.role],
+        description: systemID === review.systemId ? ROLE_NAMES[offer.role] : systemID,
       });
     }
 
     if (!choosingStorage) {
       for (const identity of gift?.identities || []) {
         if (
-          identity.systemId !== review.systemId ||
-          identity.unsupportedReason ||
-          storageIDs.has(identity.identityAddress) ||
+          identity.systemId !== roleSystemID ||
+          identity.unsupportedReason || !userCanSelect(identity.identityAddress) ||
+          storageIDs.has(key(identity.systemId, identity.identityAddress)) ||
           choices.some(item => item.identityID === identity.identityAddress)
         )
           continue;
@@ -645,7 +664,8 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
 
       if (
         selectedIdentity &&
-        !storageIDs.has(selectedIdentity.identityID) &&
+        selectedIdentity.systemID === roleSystemID &&
+        !storageIDs.has(key(selectedIdentity.systemID, selectedIdentity.identityID)) &&
         !choices.some(item => item.identityID === selectedIdentity.identityID)
       )
         choices.push({
@@ -663,8 +683,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
         (picker?.field === 'user'
           ? selectedIdentity?.identityID
           : storageBindings[picker?.index]?.[picker?.field]) &&
-      (picker?.field !== 'user' ||
-        item.systemID === selectedIdentity?.systemID),
+      item.systemID === (picker?.field === 'user' ? selectedIdentity?.systemID : storageBindings[picker?.index]?.storageSystemID || review?.systemId),
   )?.key;
 
   const giftPending = review?.hasGift && !review.giftConfirmed;
@@ -683,7 +702,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
     !feeReview &&
     !preparingPayment;
   const storageIncomplete =
-    requiresSharedStorage &&
+    usingSharedStorage &&
     (storageLookupPending ||
       storageLookupFailed ||
       !storageBindings.length ||
@@ -721,12 +740,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
           {
             selectedIdentity,
             delegateRevision: review?.delegateRevision,
-            // Resume an already prepared arrangement, but never add storage to a
-            // new approval unless the app's signed request requires it.
-            storageBindings:
-              requiresSharedStorage || review?.selectionsLocked
-                ? storageBindings
-                : [],
+            storageBindings: usingSharedStorage || review?.selectionsLocked ? storageBindings : [],
           },
           context,
         ),
@@ -789,6 +803,8 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
           : 'Notify app',
       onPress: notifyApp,
     };
+  } else if (review?.status === AUTHORIZATION_STATUS.WAITING_FOR_STORAGE) {
+    primaryAction = {label: 'Continue authorization', onPress: approve};
   } else if (pendingConfirmation) {
     primaryAction = {label: 'Done for now', onPress: finish, exit: true};
   } else if (frozen) {
@@ -880,6 +896,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
     (feeReview?.fees || []).map(fee => [fee.currency, fee.ticker]),
   );
   const giftAllocation = feeReview?.giftAllocation;
+  const foreignStorageFee = feeReview && feeReview.systemID !== review?.systemId;
   const stepTitle = feeReview
     ? 'Approve connection'
     : frozen || closed
@@ -967,7 +984,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
               )}
             </View>
 
-            {!closed && !frozen && !feeReview && !preparingPayment && (
+            {review.appEncryption && !closed && !frozen && !feeReview && !preparingPayment && (
               <View style={styles.card}>
                 <Text accessibilityRole="header" style={styles.subtitle}>
                   Private app messages
@@ -988,7 +1005,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
               <>
                 <View style={styles.card}>
                   <Text accessibilityRole="header" style={styles.subtitle}>
-                    Pay now · Complete setup
+                    {foreignStorageFee ? 'Pay now · Set up shared storage' : 'Pay now · Complete setup'}
                   </Text>
                   {feeReview.fees.length ? (
                     <AmountRows
@@ -1007,11 +1024,12 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                     {feeReview.transactionCount === 1
                       ? 'transaction'
                       : 'transactions'}
-                    . This fee covers the identity changes and app approval
-                    together.
+                    {foreignStorageFee
+                      ? ` on ${feeReview.systemID}. This updates storage access. App approval follows on ${review.systemId}.`
+                      : '. This fee covers the identity changes and app approval together.'}
                   </Text>
                   <Text style={styles.body}>
-                    {review.hasGift
+                    {feeReview.paidFromGift || giftAllocation
                       ? 'Paid from the gift funds. You do not need an existing balance.'
                       : 'Paid from your available wallet funds.'}
                   </Text>
@@ -1066,7 +1084,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                   )}
                   {feeReview.identityID && (
                     <DetailRow label="Identity being updated">
-                      {identityName(feeReview.identityID)}
+                      {identityName(feeReview.identityID, feeReview.systemID)}
                     </DetailRow>
                   )}
                 </View>
@@ -1123,8 +1141,10 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                     ? review.hasResponseDestination === false
                       ? 'This request has no return address. Copy the signed response and return it to the app.'
                       : 'Send the result back to the app to finish this request.'
+                    : review.status === AUTHORIZATION_STATUS.WAITING_FOR_STORAGE
+                    ? 'Continue authorization after the storage update confirms. Each network has its own fee review.'
                     : pendingConfirmation
-                    ? 'One transaction completes your identity setup and app approval. Waiting for one block confirmation.'
+                    ? 'Waiting for one block confirmation of the app approval.'
                     : 'Your approval is saved. Check progress to confirm it or resume an interrupted submission.'}
                 </Text>
                 {selectedIdentity && (
@@ -1215,7 +1235,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                   </Text>
                   <Text style={styles.body}>
                     These identities and funds will set up your connection in
-                    one transaction.
+                    the approval transaction.
                   </Text>
                   {gift?.requiresPassword && (
                     <TextInput
@@ -1296,13 +1316,32 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
               </View>
             )}
 
-            {choosingIdentity && selectedIdentity && requiresSharedStorage && (
+            {choosingIdentity && selectedIdentity && optionalStorageOffered && !usingSharedStorage && (
+              <View style={styles.card}>
+                <Text style={styles.subtitle}>Optional shared storage</Text>
+                <Text style={styles.body}>
+                  This app offers shared storage. You can approve the connection without sharing a storage identity.
+                </Text>
+                <Button mode="outlined" disabled={loading} onPress={() => {
+                  storageEdits.current = {structure: false, fields: []};
+                  setStorageBindings([{}]);
+                }}>
+                  Use shared storage
+                </Button>
+              </View>
+            )}
+            {choosingIdentity && selectedIdentity && usingSharedStorage && (
               <View style={styles.card}>
                 <Text style={styles.body}>
                   The app can write to shared storage without asking each time.
                   You keep independent signing, recovery, and revocation
                   control.
                 </Text>
+                {storageBindings.some(binding => binding.storageSystemID && binding.storageSystemID !== review.systemId) && (
+                  <Text style={styles.secondary}>
+                    Changes on another storage system require a separate transaction and fee. Storage access can take effect there before your app approval.
+                  </Text>
+                )}
                 {storageLookupPending && (
                   <Text style={styles.secondary}>
                     Checking this identity’s existing app storage…
@@ -1314,11 +1353,22 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                     existing app connection.
                   </Text>
                 )}
+                {optionalStorageOffered && (
+                  <Button mode="outlined" disabled={loading} onPress={() => {
+                    storageEdits.current = {structure: true, fields: []};
+                    setStorageBindings([]);
+                    setExistingStorage(null);
+                    setPicker(null);
+                    if (storageLookupFailed) setError(null);
+                  }}>
+                    Continue without storage
+                  </Button>
+                )}
                 {storageBindings.map((binding, index) => (
                   <DetailRow
-                    key={binding.storageIdentity || index}
+                    key={`${binding.storageSystemID || review.systemId}:${binding.storageIdentity || index}`}
                     label="Shared storage">
-                    {identityName(binding.storageIdentity) ||
+                    {identityName(binding.storageIdentity, binding.storageSystemID) ||
                       'Choose storage below'}
                   </DetailRow>
                 ))}
@@ -1330,7 +1380,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                   summary={
                     storageBindings.length
                       ? `${storageBindings.length} selected`
-                      : 'Required by this app'
+                      : requiresSharedStorage ? 'Required by this app' : 'Optional'
                   }
                   initiallyOpen>
                   {storageBindings.map((binding, index) => (
@@ -1338,6 +1388,9 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                       <Text accessibilityRole="header" style={styles.subtitle}>
                         Storage {index + 1}
                       </Text>
+                      {binding.storageSystemID && binding.storageSystemID !== review.systemId && (
+                        <DetailRow label="Storage system">{binding.storageSystemID}</DetailRow>
+                      )}
                       {STORAGE_IDENTITY_FIELDS.map(([field, label]) => {
                         const disabled =
                           loading ||
@@ -1348,7 +1401,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                             key={field}
                             title={label}
                             description={
-                              identityName(binding[field]) || 'Choose identity'
+                              identityName(binding[field], binding.storageSystemID) || 'Choose identity'
                             }
                             titleStyle={styles.eyebrow}
                             descriptionStyle={styles.body}
@@ -1357,7 +1410,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                             style={styles.selection}
                             accessibilityRole="button"
                             accessibilityLabel={`${label}: ${
-                              identityName(binding[field]) || 'Choose identity'
+                              identityName(binding[field], binding.storageSystemID) || 'Choose identity'
                             }`}
                             accessibilityState={{disabled}}
                             right={props =>
@@ -1427,6 +1480,10 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                 <DetailRow label="Delegator identity (app)">
                   {review.appId}
                 </DetailRow>
+                {review.appSystemId && review.appSystemId !== review.systemId && (
+                  <DetailRow label="App system">{review.appSystemId}</DetailRow>
+                )}
+                <DetailRow label="Delegate system">{review.systemId}</DetailRow>
                 <DetailRow label="Delegatee identity (representative)">
                   {review.delegateId}
                 </DetailRow>
@@ -1456,6 +1513,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                 {storageBindings.map((binding, index) => (
                   <View key={index} style={styles.section}>
                     <Text style={styles.subtitle}>Storage {index + 1}</Text>
+                    <DetailRow label="Storage system">{binding.storageSystemID || review.systemId}</DetailRow>
                     {STORAGE_IDENTITY_FIELDS.map(
                       ([field, label]) =>
                         binding[field] && (
@@ -1475,9 +1533,9 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                     </Text>
                     {offers.map(offer => (
                       <DetailRow
-                        key={`${offer.role}:${offer.identityID}`}
+                        key={`${offer.role}:${offer.systemID || review.systemId}:${offer.identityID}`}
                         label={ROLE_NAMES[offer.role]}>
-                        {offer.name || offer.identityID}
+                        {offer.name || offer.identityID}{offer.systemID && offer.systemID !== review.systemId ? ` on ${offer.systemID}` : ''}
                       </DetailRow>
                     ))}
                   </View>
@@ -1526,11 +1584,17 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
               }
               storageEdits.current.fields[picker.index].add(picker.field);
               setStorageBindings(current =>
-                current.map((binding, index) =>
-                  index === picker.index
-                    ? {...binding, [picker.field]: item.identityID}
-                    : binding,
-                ),
+                current.map((binding, index) => {
+                  if (index !== picker.index) return binding;
+                  if (picker.field === 'storageIdentity' && item.systemID !== (binding.storageSystemID || review.systemId)) {
+                    storageEdits.current.fields[index] = new Set(['storageIdentity']);
+                    return {
+                      storageIdentity: item.identityID,
+                      ...(item.systemID !== review.systemId ? {storageSystemID: item.systemID} : {}),
+                    };
+                  }
+                  return {...binding, [picker.field]: item.identityID};
+                }),
               );
             }
             setPicker(null);

@@ -45,6 +45,24 @@ import {getIdentity} from '../../../utils/api/channels/verusid/requests/getIdent
 const Stack = createStackNavigator();
 const ManagementContext = createContext(null);
 const MIN_TOUCH_TARGET_SIZE = 44;
+const networkLabel = systemID => {
+  try {
+    const coin = CoinDirectory.getBasicCoinObj(systemID);
+    return coin.display_ticker || coin.id;
+  } catch (_) {
+    return systemID;
+  }
+};
+const storageSelection = ({storageID, storageSystemID}) => ({
+  storageIDs: [{storageID, storageSystemID}],
+});
+const storageActionOptions = (context, storage) => ({
+  ...context,
+  relatedUsers: storage.users,
+  partialAuthorizationJobIds: storage.partialAuthorizationJobIds,
+});
+const partialStorageNotice =
+  'Taking back this storage stops its pending app authorization. An approval transaction already submitted can still confirm.';
 const STORAGE_STATUS_LABELS = {
   [STORAGE_ACCESS_STATE.SHARED]: 'Storage access remains',
   [STORAGE_ACCESS_STATE.WALLET_ONLY]: 'App access removed',
@@ -257,7 +275,7 @@ export default function LinkedAppInstances({navigation}) {
       return;
     Alert.alert(
       'Revoke this app instance?',
-      `${instance.title} will no longer be approved to represent ${app.title} in wallet requests. Other instances stay approved. Shared storage access is managed separately.`,
+      `${instance.title} on ${networkLabel(instance.systemID)} will no longer be approved to represent ${app.title} on ${networkLabel(app.systemID)} in wallet requests. Other instances stay approved. Shared storage access is managed separately.`,
       [
         {text: 'Cancel', style: 'cancel'},
         {
@@ -275,6 +293,8 @@ export default function LinkedAppInstances({navigation}) {
                   {
                     ...context,
                     relatedUsers: instance.users,
+                    appSystemID: app.systemID,
+                    delegateSystemID: instance.systemID,
                   },
                 ),
               'This app instance is no longer approved.',
@@ -296,7 +316,7 @@ export default function LinkedAppInstances({navigation}) {
       return;
     Alert.alert(
       'Remove app access?',
-      `${storage.title} will become fully controlled by your wallet and appear in your linked identities after confirmation. All apps using this storage will lose signing access, and approvals that depend on it will be removed. Previously shared data cannot be taken back.`,
+      `${storage.title} on ${networkLabel(storage.storageSystemID)} will become fully controlled by your wallet and appear in your linked identities after confirmation. All apps using this storage will lose signing access, and approvals that depend on it will be removed. Previously shared data cannot be taken back.${storage.partialAuthorizationJobIds?.length ? ' ' + partialStorageNotice : ''}`,
       [
         {text: 'Cancel', style: 'cancel'},
         {
@@ -309,10 +329,8 @@ export default function LinkedAppInstances({navigation}) {
               () =>
                 removeAuthorizationStorageAccess(
                   storage.users[0],
-                  {
-                    storageIDs: [storage.storageID],
-                  },
-                  {...context, relatedUsers: storage.users},
+                  storageSelection(storage),
+                  storageActionOptions(context, storage),
                 ),
               'App access is removed. The identity is now linked to your wallet.',
             ),
@@ -325,17 +343,22 @@ export default function LinkedAppInstances({navigation}) {
     if (!storage.users.length) return;
     // This action only links an identity after a fresh ownership check. It
     // never falls back to submitting a removal transaction if access changed.
-    return performAction(
+    const add = () => performAction(
       `storage:${storage.key}`,
       'Adding identity to wallet…',
       () =>
         addAuthorizationStorageToWallet(
           storage.users[0],
-          {storageIDs: [storage.storageID]},
-          {...context, relatedUsers: storage.users},
+          storageSelection(storage),
+          storageActionOptions(context, storage),
         ),
       'The identity is now linked to your wallet. No transaction was needed.',
     );
+    if (!storage.partialAuthorizationJobIds?.length) return add();
+    Alert.alert('Add storage and stop authorization?', partialStorageNotice, [
+      {text: 'Cancel', style: 'cancel'},
+      {text: 'Add to wallet', onPress: add},
+    ]);
   };
 
   const manageStorage = storage => {
@@ -542,7 +565,7 @@ function ConnectedAppsList({navigation}) {
               title={app.title}
               titleStyle={registrationStyles.subtitle}
               titleNumberOfLines={2}
-              description={`${appApprovalLabel(app)}${
+              description={`${networkLabel(app.systemID)} · ${appApprovalLabel(app)}${
                 app.storage.length
                   ? ` · ${app.storage.length} storage ${
                       app.storage.length === 1 ? 'identity' : 'identities'
@@ -582,7 +605,7 @@ function ConnectedAppsList({navigation}) {
                 title={storage.title}
                 titleStyle={registrationStyles.subtitle}
                 titleNumberOfLines={2}
-                description={STORAGE_STATUS_LABELS[storage.status]}
+                description={`${networkLabel(storage.storageSystemID)} · ${STORAGE_STATUS_LABELS[storage.status]}`}
                 descriptionStyle={registrationStyles.muted}
                 descriptionNumberOfLines={2}
                 accessibilityRole="button"
@@ -658,6 +681,7 @@ function ConnectedAppMenu({route, navigation}) {
           </View>
           <Disclosure title="App details">
             <DetailRow label="App identity">{app.appID}</DetailRow>
+            <DetailRow label="Network">{networkLabel(app.systemID)}</DetailRow>
           </Disclosure>
         </>
       ) : (
@@ -691,6 +715,7 @@ function ConnectedAppInstances({route}) {
                 <Text selectable style={registrationStyles.subtitle}>
                   {instance.title}
                 </Text>
+                <Text style={registrationStyles.muted}>{networkLabel(instance.systemID)}</Text>
                 <Disclosure title="Instance details">
                   <DetailRow label="Delegate identity">
                     {instance.delegateID}
@@ -793,7 +818,7 @@ function ConnectedAppStorage({route}) {
                   {storage.title}
                 </Text>
                 <Text style={registrationStyles.subtitle}>
-                  {STORAGE_STATUS_LABELS[storage.status]}
+                  {networkLabel(storage.storageSystemID)} · {STORAGE_STATUS_LABELS[storage.status]}
                 </Text>
                 <Text style={registrationStyles.body}>
                   {unavailable
@@ -808,6 +833,9 @@ function ConnectedAppStorage({route}) {
                     ? 'Only your wallet can sign for this identity. Remove the remaining app records to add it to your wallet.'
                     : 'Other keys can still sign for this identity, even if its app approval was revoked. Remove app access to take full ownership and add it to your wallet.'}
                 </Text>
+                {!!storage.partialAuthorizationJobIds?.length && (canAdd || canRemove) && (
+                  <Text style={registrationStyles.body}>{partialStorageNotice}</Text>
+                )}
                 <Disclosure title="Storage details">
                   <DetailRow label="Storage identity">
                     {storage.storageID}

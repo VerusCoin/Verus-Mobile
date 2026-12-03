@@ -20,6 +20,7 @@ import {decryptAuthorizationCredentialValue} from '../deeplink/credentials/scope
 import {
   authorizationContext,
   authorizationSource,
+  authorizationRelatedSource,
   assertIndependentIdentityControl,
   walletAuthorizationKeys,
 } from './controls';
@@ -254,13 +255,26 @@ export const loadAuthorizationCredentials = async (
     records.map(async entry => {
       if (!(entry.record instanceof AuthorizationCredential)) return;
       try {
-        const signingSystemID = entry.record.getSystemID(source.rootSystemID);
-        const signingSource = signingSystemID === source.systemID
-          ? source
-          : authorizationSource(signingSystemID, context);
+        const delegateSystemID = entry.record.getDelegateSystemID(
+          source.rootSystemID,
+        );
+        const delegatorSystemID = entry.record.getDelegatorSystemID(
+          source.rootSystemID,
+        );
+        const delegateSource = authorizationRelatedSource(
+          delegateSystemID,
+          source,
+          context,
+        );
+        const delegatorSource = authorizationRelatedSource(
+          delegatorSystemID,
+          delegateSource,
+          context,
+        );
         entry.identities = await resolveAppAuthorizationIdentities(
-          signingSource,
+          delegateSource,
           entry.record,
+          delegatorSource,
         );
         context.assertActive();
       } catch (error) {

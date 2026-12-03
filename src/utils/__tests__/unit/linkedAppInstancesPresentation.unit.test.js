@@ -152,14 +152,15 @@ const storageDefinition = {
   },
 };
 const app = {
-  key: `system:${appID}`,
+  key: `app-chain:${appID}`,
   appID,
-  systemID: 'system',
+  systemID: 'app-chain',
   title: 'Shared Notes@',
   approvalUnknown: false,
   instances: delegateIDs.map((delegateID, index) => ({
     key: `system:${delegateID}`,
     delegateID,
+    systemID: 'system',
     title: `Notes instance ${index + 1}@`,
     users: index === 0 ? users : [users[1]],
   })),
@@ -372,7 +373,7 @@ test('revokes one delegate across its approving identities without touching stor
   expect(mockRevoke).toHaveBeenCalledTimes(1);
   expect(mockRevoke).toHaveBeenCalledWith(
     users[0], appID, delegateIDs[0],
-    expect.objectContaining({assertActive: expect.any(Function), relatedUsers: users}),
+    expect.objectContaining({appSystemID: 'app-chain', delegateSystemID: 'system', relatedUsers: users}),
   );
   expect(mockRemoveStorageAccess).not.toHaveBeenCalled();
 });
@@ -385,7 +386,7 @@ test('removes access from one storage identity and explains its return to the wa
   expect(Alert.alert.mock.calls.at(-1)[1]).toMatch(/wallet/i);
   expect(mockRemoveStorageAccess).toHaveBeenCalledTimes(1);
   expect(mockRemoveStorageAccess).toHaveBeenCalledWith(
-    users[0], {storageIDs: [storageIDs[0]]},
+    users[0], {storageIDs: [{storageID: storageIDs[0], storageSystemID: 'system'}]},
     expect.objectContaining({assertActive: expect.any(Function), relatedUsers: users}),
   );
   expect(mockRevoke).not.toHaveBeenCalled();
@@ -624,17 +625,40 @@ test.each([
 });
 
 test('retained shared storage can remove its signing access after the app approval is gone', async () => {
-  await showRetainedStorage({hasCredentials: false});
+  await showRetainedStorage({
+    hasCredentials: false,
+    storageSystemID: 'storage-chain',
+    partialAuthorizationJobIds: ['partial-setup'],
+  });
   expect(textContent(view.root)).toContain('Storage access remains');
   expect(button('Remove app access')).toBeDefined();
   expect(button('Add to wallet')).toBeUndefined();
   await confirm('Remove app access');
+  expect(Alert.alert.mock.calls.at(-1)[1]).toContain('stops its pending app authorization');
   expect(mockRemoveStorageAccess).toHaveBeenCalledWith(
-    users[0], {storageIDs: [storageIDs[0]]},
-    expect.objectContaining({relatedUsers: users}),
+    users[0], {storageIDs: [{storageID: storageIDs[0], storageSystemID: 'storage-chain'}]},
+    expect.objectContaining({relatedUsers: users, partialAuthorizationJobIds: ['partial-setup']}),
   );
   expect(mockRevoke).not.toHaveBeenCalled();
   expect(mockAddToWallet).not.toHaveBeenCalled();
+});
+
+test('requires confirmation to stop partial authorization when adding its wallet-only storage', async () => {
+  await showRetainedStorage({
+    status: STORAGE_ACCESS_STATE.WALLET_ONLY,
+    hasCredentials: false,
+    partialAuthorizationJobIds: ['partial-setup'],
+  });
+  act(() => button('Add to wallet').props.onPress());
+  expect(mockAddToWallet).not.toHaveBeenCalled();
+  const [title, message, actions] = Alert.alert.mock.calls.at(-1);
+  expect(title).toContain('stop authorization');
+  expect(message).toContain('already submitted can still confirm');
+  await act(async () => actions.find(action => action.text === 'Add to wallet').onPress());
+  expect(mockAddToWallet).toHaveBeenCalledWith(
+    users[0], {storageIDs: [{storageID: storageIDs[0], storageSystemID: 'system'}]},
+    expect.objectContaining({partialAuthorizationJobIds: ['partial-setup']}),
+  );
 });
 
 test('wallet-only retained storage is added with a fresh check and no destructive transaction prompt', async () => {
@@ -646,7 +670,7 @@ test('wallet-only retained storage is added with a fresh check and no destructiv
   expect(button('Remove app access')).toBeUndefined();
   await act(async () => button('Add to wallet').props.onPress());
   expect(mockAddToWallet).toHaveBeenCalledWith(
-    users[0], {storageIDs: [storageIDs[0]]},
+    users[0], {storageIDs: [{storageID: storageIDs[0], storageSystemID: 'system'}]},
     expect.objectContaining({assertActive: expect.any(Function), relatedUsers: users}),
   );
   expect(Alert.alert).not.toHaveBeenCalled();
@@ -820,7 +844,7 @@ test('an open storage review remains actionable when refresh resolves its app as
     typeof message === 'string' && message.includes('same key'))).toBe(false);
   await act(async () => button('Add to wallet').props.onPress());
   expect(mockAddToWallet).toHaveBeenCalledWith(
-    users[0], {storageIDs: [storage.storageID]},
+    users[0], {storageIDs: [{storageID: storage.storageID, storageSystemID: storage.storageSystemID}]},
     expect.objectContaining({relatedUsers: users}),
   );
   expect(Alert.alert).not.toHaveBeenCalled();

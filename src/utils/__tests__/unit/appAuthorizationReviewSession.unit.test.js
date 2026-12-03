@@ -749,6 +749,52 @@ it('shows required storage and prevents approval until every role is selected', 
   );
 });
 
+it('keeps offered storage opt-in and permits a connection without reading any saved storage', async () => {
+  mockLoadReview.mockResolvedValue({
+    ...initialReview,
+    offers: [{role: AppAuthorizationOfferRole.STORAGE, identityID: 'offered-storage'}],
+  });
+  await mount();
+  expect(button('Use shared storage')).toBeDefined();
+  expect(button('Add storage')).toBeUndefined();
+  expect(button('Review fees').props.disabled).toBe(false);
+  expect(mockLoadStorageSelection).not.toHaveBeenCalled();
+  await act(async () => button('Review fees').props.onPress());
+  expect(mockApprove.mock.calls[0][1].storageBindings).toEqual([]);
+});
+
+it('submits a complete optional storage selection only after the user opts in', async () => {
+  mockLoadReview.mockResolvedValue({
+    ...initialReview,
+    offers: [{role: AppAuthorizationOfferRole.STORAGE, identityID: 'offered-storage'}],
+  });
+  await mount();
+  await act(async () => button('Use shared storage').props.onPress());
+  expect(mockLoadStorageSelection).toHaveBeenCalledTimes(1);
+  expect(button('Review fees').props.disabled).toBe(false);
+  await act(async () => button('Review fees').props.onPress());
+  expect(mockApprove.mock.calls[0][1].storageBindings).toEqual([{
+    storageIdentity: 'offered-storage',
+    recoveryIdentity: initialReview.selectedIdentity.identityID,
+    revocationIdentity: initialReview.selectedIdentity.identityID,
+  }]);
+});
+
+it('requires complete roles after opting in and permits opting back out', async () => {
+  mockLoadReview.mockResolvedValue({
+    ...initialReview,
+    offers: ['one', 'two'].map(identityID => ({role: AppAuthorizationOfferRole.STORAGE, identityID})),
+  });
+  await mount();
+  await act(async () => button('Use shared storage').props.onPress());
+  expect(button('Review fees').props.disabled).toBe(true);
+  await act(async () => button('Continue without storage').props.onPress());
+  expect(button('Use shared storage')).toBeDefined();
+  expect(button('Review fees').props.disabled).toBe(false);
+  await act(async () => button('Review fees').props.onPress());
+  expect(mockApprove.mock.calls[0][1].storageBindings).toEqual([]);
+});
+
 it('uses the existing app storage instead of a new offer and locks only the storage IDs', async () => {
   const existing = [
     {
@@ -770,6 +816,7 @@ it('uses the existing app storage instead of a new offer and locks only the stor
     initialReview.selectedIdentity,
     initialReview.appId,
     expect.any(Object),
+    initialReview.systemId,
   );
   expect(textContent(view.root)).toContain(
     'same shared storage as your existing app connection',
@@ -1727,4 +1774,19 @@ it('keeps the combined transaction waiting screen dismissible without claiming g
   expect(button('Done for now').props.disabled).not.toBe(true);
   act(() => button('Done for now').props.onPress());
   expect(props.navigation.dispatch).toHaveBeenCalled();
+});
+
+it('displays the foreign storage system and selects authorities on that system for an authorization without a channel', async () => {
+  mockIdentities.push({key: 'remote:remote-owner', systemID: 'remote', identityID: 'remote-owner', title: 'Remote owner'});
+  mockLoadReview.mockResolvedValue({
+    ...initialReview, appEncryption: undefined, appSystemId: 'publisher', requiresSharedStorage: true,
+    offers: [{role: AppAuthorizationOfferRole.STORAGE, identityID: 'storage', systemID: 'remote'}],
+  });
+  await mount();
+  expect(textContent(view.root)).not.toContain('Private app messages');
+  expect(textContent(view.root)).toContain('Storage systemremote');
+  await act(async () => button('Review fees').props.onPress());
+  expect(mockApprove.mock.calls[0][1].storageBindings).toEqual([{
+    storageIdentity: 'storage', storageSystemID: 'remote', revocationIdentity: 'remote-owner', recoveryIdentity: 'remote-owner',
+  }]);
 });

@@ -25,6 +25,7 @@ import {
   assertAuthorizationStorageControl,
   assertIndependentIdentityControl,
   authorizationContext,
+  authorizationRelatedSource,
   authorizationSource,
   withAuthorizationReadScope,
   walletAuthorizationKeys,
@@ -219,6 +220,9 @@ const authorize = async (
   VrpcProvider.initEndpoint(coinObj.system_id, coinObj.vrpc_endpoints[0]);
   const source = authorizationSource(coinObj.system_id, context);
   const client = source.client;
+  const sourceForSystem = systemID =>
+    authorizationRelatedSource(systemID, source, context);
+  const resolveSystem = systemID => sourceForSystem(systemID).client;
 
   // Bootstrap is the only scoped request admitted without an existing grant.
   // The SDK enforces exact detail ordering, expiry, current D signers and A's
@@ -229,6 +233,9 @@ const authorize = async (
         request,
         undefined,
         coinObj.system_id,
+        undefined,
+        false,
+        resolveSystem,
       ))
     ) {
       throw new Error('Failed to verify app authorization request.');
@@ -244,6 +251,11 @@ const authorize = async (
     }
 
     if (selectedIdentity) {
+      if (selectedIdentity.systemID !== coinObj.system_id) {
+        throw new Error(
+          'The authorization response identity must be on the delegate’s system.',
+        );
+      }
       const user = await assertIndependentIdentityControl(
         selectedIdentity,
         {...context, sessionScope, assertActive},
@@ -419,8 +431,10 @@ const authorize = async (
       }
       // Reject unsupported profiles before opening credentials. The SDK's grant
       // check reuses these reads, and the phase checks their freshness once.
-      await assertAppDelegatorProfileSupportedV1(source, {
-        systemID: coinObj.system_id,
+      const delegatorSystemID = request.getDelegatorSystemID();
+      const delegatorSource = sourceForSystem(delegatorSystemID);
+      await assertAppDelegatorProfileSupportedV1(delegatorSource, {
+        systemID: delegatorSystemID,
         identityID: appScopeID,
       });
       assertActive();
@@ -457,7 +471,10 @@ const authorize = async (
               record instanceof AuthorizationCredential &&
               identities?.appID === appScopeID &&
               identities?.delegateID === signerID &&
-              record.getSystemID(source.rootSystemID) === coinObj.system_id,
+              record.getDelegateSystemID(source.rootSystemID) ===
+                coinObj.system_id &&
+              record.getDelegatorSystemID(source.rootSystemID) ===
+                delegatorSystemID,
           )
         )
           throw new Error(NO_CURRENT_APP_APPROVAL);
@@ -473,6 +490,7 @@ const authorize = async (
 
         const valid = await client.verifyDelegatedGenericRequest(request, {
           user,
+          resolveSystem,
           rootSystemID: source.rootSystemID,
           records: view.records,
           verifyFreshness: context.verifyFreshness,
@@ -493,6 +511,7 @@ const authorize = async (
               binding,
               appKeyIDs,
               guardedContext,
+              coinObj.system_id,
             );
             return true;
           },

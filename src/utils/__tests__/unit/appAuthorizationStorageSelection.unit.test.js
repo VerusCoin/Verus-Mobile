@@ -31,7 +31,7 @@ const connection = (marker, storage = ['storage'], app = appID) => {
       ? AuthorizationCredential.FLAG_CONTAINS_STORAGE_BINDINGS
       : AuthorizationCredential.FLAGS_NONE,
     grantID,
-    signingSystemID: systemID,
+    delegateSystemID: systemID,
     delegateRevision: revision,
     delegatorRevision: revision,
     ...(records.length
@@ -81,7 +81,7 @@ test('deduplicates identical encrypted copies without losing a relationship', ()
 test('accepts explicit and omitted root systems in equivalent copies of a grant and its storage', () => {
   const explicit = connection('1');
   const implicit = connection('1');
-  delete implicit.grants[0].record.data.signingSystemID;
+  delete implicit.grants[0].record.data.delegateSystemID;
   delete implicit.storageBindings[0].record.data.storageSystemID;
 
   expect(selected(merge(explicit, implicit))).toEqual([
@@ -96,7 +96,7 @@ test.each(['VRSC', 'VRSCTEST'])(
     const view = connection('1');
     view.rootSystemID = rootSystemID;
     const grant = view.grants[0].record;
-    delete grant.data.signingSystemID;
+    delete grant.data.delegateSystemID;
     delete view.storageBindings[0].record.data.storageSystemID;
     grant.data.storageManifestHash = deriveAppAuthorizationStorageManifest(
       view.storageBindings.map(({record}) => record),
@@ -116,7 +116,7 @@ test('inherits a nonroot grant system without treating its host identity as the 
   const nonrootSystemID = id('other-system');
   const view = connection('1');
   const grant = view.grants[0].record;
-  grant.data.signingSystemID = nonrootSystemID;
+  grant.data.delegateSystemID = nonrootSystemID;
   delete view.storageBindings[0].record.data.storageSystemID;
   grant.data.storageManifestHash = deriveAppAuthorizationStorageManifest(
     view.storageBindings.map(({record}) => record),
@@ -128,7 +128,7 @@ test('inherits a nonroot grant system without treating its host identity as the 
   ).toEqual([
     expect.objectContaining({storageSystemID: nonrootSystemID}),
   ]);
-  delete grant.data.signingSystemID;
+  delete grant.data.delegateSystemID;
   expect(
     getExistingAuthorizationStorageBindings(view, appID, nonrootSystemID),
   ).toEqual([]);
@@ -170,4 +170,17 @@ test('requires identity history before allowing a new storage selection', () => 
   view.grants[0].identityError = 'Identity history unavailable';
 
   expect(() => selected(view)).toThrow('Refresh to load its identity history');
+});
+
+test('distinguishes identical storage addresses on different systems and reused app IDs on different delegator systems', () => {
+  const view = connection('1', ['same', 'other']);
+  view.storageBindings[1].record.data.storageID = id('same');
+  const foreign = id('foreign');
+  const grant = view.grants[0].record;
+  grant.data.delegatorSystemID = foreign;
+  view.storageBindings[1].record.data.storageSystemID = foreign;
+  grant.data.storageManifestHash = deriveAppAuthorizationStorageManifest(view.storageBindings.map(item => item.record), systemID);
+  expect(selected(view)).toEqual([]);
+  expect(getExistingAuthorizationStorageBindings(view, appID, systemID, foreign).map(binding => [binding.storageID, binding.storageSystemID]))
+    .toEqual([[id('same'), systemID], [id('same'), foreign]]);
 });

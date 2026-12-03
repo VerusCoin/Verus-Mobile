@@ -99,7 +99,7 @@ const rpcResult = response => {
 
 // Confirm inclusion in the endpoint's active chain, not just an RPC broadcast
 // acknowledgement or a transaction that happens to be in its mempool.
-export const confirmAuthorizationTransaction = async (receipt, options) => {
+export const getAuthorizationTransactionStatus = async (receipt, options) => {
   const context = captureAuthorizationContext(options);
   assertAuthorizationContext(context);
   if (!receipt?.systemId || !receipt.txid)
@@ -113,16 +113,17 @@ export const confirmAuthorizationTransaction = async (receipt, options) => {
   VrpcProvider.initEndpoint(receipt.systemId, coin.vrpc_endpoints[0]);
   const response = await getTransaction(receipt.systemId, receipt.txid, 1);
   assertAuthorizationContext(context);
-  if (response?.error?.code === -5) return false;
+  if (response?.error?.code === -5) return 'missing';
   const transaction = rpcResult(response);
   if (
     !Number.isSafeInteger(transaction.confirmations) ||
     transaction.confirmations < AUTHORIZATION_MIN_CONFIRMATIONS
   )
-    return false;
+    return 'pending';
   if (
     transaction.txid !== receipt.txid ||
-    Transaction.fromHex(transaction.hex, networks.verus).getId() !== receipt.txid ||
+    Transaction.fromHex(transaction.hex, networks.verus).getId() !==
+      receipt.txid ||
     (receipt.rawTx != null && transaction.hex !== receipt.rawTx) ||
     !transaction.blockhash
   ) {
@@ -142,18 +143,21 @@ export const confirmAuthorizationTransaction = async (receipt, options) => {
     block.confirmations < AUTHORIZATION_MIN_CONFIRMATIONS ||
     !block.tx?.includes(receipt.txid)
   )
-    return false;
+    return 'pending';
   const active = rpcResult(
     await getBlock(receipt.systemId, String(block.height), 1),
   );
   assertAuthorizationContext(context);
-  return (
+  const confirmed =
     active.hash === transaction.blockhash &&
     active.height === block.height &&
     Number.isSafeInteger(active.confirmations) &&
-    active.confirmations >= AUTHORIZATION_MIN_CONFIRMATIONS
-  );
+    active.confirmations >= AUTHORIZATION_MIN_CONFIRMATIONS;
+  return confirmed ? 'confirmed' : 'pending';
 };
+
+export const confirmAuthorizationTransaction = async (receipt, options) =>
+  (await getAuthorizationTransactionStatus(receipt, options)) === 'confirmed';
 
 /** Shared durable writer for combined authorization and access removals. */
 export const submitAuthorizationIdentityUpdate = async (
@@ -177,6 +181,13 @@ export const submitAuthorizationIdentityUpdate = async (
   if (!coin?.vrpc_endpoints?.[0])
     throw new Error('Unsupported authorization identity chain.');
   VrpcProvider.initEndpoint(systemID, coin.vrpc_endpoints[0]);
+  if (job.systemId && systemID !== job.systemId) {
+    const remote = VrpcProvider.getVerusIdInterface(systemID).interface;
+    const info = rpcResult(await remote.getInfo());
+    assertAuthorizationContext(context);
+    if (info.chainid !== systemID)
+      throw new Error('The endpoint is on a different storage system.');
+  }
   const identityContext = captureIdentityUpdateContext({
     sessionScope: context.sessionScope,
     systemId: systemID,
@@ -219,18 +230,24 @@ export const submitAuthorizationIdentityUpdate = async (
   };
   const saved = job.transactions?.[receiptKey];
   if (saved) {
-    if (await confirmAuthorizationTransaction(saved, context)) return saved;
+    const status = await getAuthorizationTransactionStatus(saved, context);
+    if (status === 'confirmed') return saved;
     if (!saved.rawTx) {
       throw new Error(
         'The completed authorization transaction is no longer confirmed. Review current app access before submitting another update.',
       );
     }
+    if (saved.status === 'submitted' && status === 'pending') return saved;
+    // A transaction can disappear after a successful handoff. Its exact bytes
+    // must pass the durable writer's lookup and admission checks before retry.
+    const retained =
+      saved.status === 'submitted' ? {...saved, status: 'prepared'} : saved;
     // Existing receipt reconciliation occurs even after the request expires;
     // beforeSend still prohibits a fresh handoff after its signed deadline.
     await broadcastPendingTransactions({
       pendingBroadcast: createPendingBroadcast({
         kind: 'app-authorization',
-        transactions: [saved],
+        transactions: [retained],
       }),
       persistPendingBroadcast: batch => persist(batch.transactions[0]),
       beforeSend,

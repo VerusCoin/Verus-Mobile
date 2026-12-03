@@ -255,7 +255,10 @@ const GenericRequestComplete = props => {
       const request = new GenericRequest();
       request.fromBuffer(Buffer.from(requestBufferString, 'hex'), 0);
 
-      const response = new GenericResponse();
+      const response = new GenericResponse({
+        details: [],
+        requestDelegateSystemID: request.signature?.systemID.toIAddress(),
+      });
       response.fromBuffer(Buffer.from(responseBufferString, 'hex'), 0);
       const requestContext = {request, sessionScope: source.sessionScope, assertActive};
       assertExperimentalGenericRequestAllowed(request, store.getState());

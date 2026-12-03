@@ -20,6 +20,11 @@ const mockLoadIdentity = jest.fn();
 const mockLoadRevision = jest.fn();
 const mockLoadCredentials = jest.fn();
 const mockDeriveChannel = jest.fn();
+const mockEncryptReply = jest.fn();
+const mockNativeEncrypt = jest.fn();
+jest.mock('../../api/channels/dlight/requests/encrypt', () => ({
+  encryptData: (...args) => mockNativeEncrypt(...args),
+}));
 const mockPreparePlan = jest.fn();
 const mockPlanCurrent = jest.fn();
 const mockRecoverGift = jest.fn();
@@ -85,6 +90,7 @@ jest.mock('verusid-ts-client', () => ({
 }));
 jest.mock('../../appAuthorization/controls', () => ({
   withAuthorizationReadScope: (...args) => mockReadScope(...args),
+  authorizationRelatedSource: (systemID, source) => ({...source, systemID}),
   authorizationSource: systemID => ({
     systemID,
     rootSystemID: require('verus-typescript-primitives').DEFAULT_VERUS_CHAINID,
@@ -119,11 +125,15 @@ jest.mock('../../appAuthorization/credentials', () => ({
 }));
 jest.mock('../../appAuthorization/transactions', () => ({
   confirmAuthorizationTransaction: (...args) => mockConfirm(...args),
+  getAuthorizationTransactionStatus: async (...args) =>
+    (await mockConfirm(...args)) ? 'confirmed' : 'pending',
   submitAuthorizationIdentityUpdate: (...args) => mockSubmit(...args),
 }));
 jest.mock(
   '../../deeplink/genericResponse/encryptGenericResponseDetails',
-  () => ({encryptGenericResponseDetails: async ({response}) => response}),
+  () => ({
+    encryptGenericResponseDetails: (...args) => mockEncryptReply(...args),
+  }),
 );
 jest.mock('../../deeplink/genericResponse/deliverGenericResponse', () => ({
   deliverGenericResponse: (...args) => mockDeliver(...args),
@@ -279,6 +289,9 @@ beforeEach(() => {
       ],
     },
   };
+  mockEncryptReply
+    .mockReset()
+    .mockImplementation(async ({response}) => response);
   mockVerify.mockResolvedValue(true);
   const originalDelegator = mockDelegator;
   mockLoadRevision.mockReset().mockResolvedValue(originalDelegator);
@@ -349,23 +362,29 @@ beforeEach(() => {
     },
   });
   mockSubmit.mockImplementation(async (id, options, context) => {
-    const saved = receipt();
+    const saved = {...receipt(), systemId: options.systemID};
     await updateAuthorizationJob(
       id,
-      {
+      current => ({
+        ...current,
         ...options.jobChanges,
-        transactions: {[options.receiptKey]: {...saved, status: 'prepared'}},
-      },
+        transactions: {
+          ...current.transactions,
+          [options.receiptKey]: {...saved, status: 'prepared'},
+        },
+      }),
       context,
     );
     await options.beforeSend();
     await updateAuthorizationJob(
       id,
-      {
-        transactions: {[options.receiptKey]: saved},
-        grantConfirmed: false,
-        status: 'waiting_for_grant_confirmation',
-      },
+      current => ({
+        ...current,
+        transactions: {...current.transactions, [options.receiptKey]: saved},
+        ...(options.receiptKey === 'grant'
+          ? {grantConfirmed: false, status: 'waiting_for_grant_confirmation'}
+          : {}),
+      }),
       context,
     );
     return saved;
@@ -397,6 +416,175 @@ it('writes typed self-encrypted grants and waits for confirmation before reporti
     'Wait for',
   );
   expect(mockDeliver).not.toHaveBeenCalled();
+});
+
+it('approves a two-detail request on the delegate chain and verifies the app on its own chain', async () => {
+  const appSystemID = address(16);
+  mockDelegator.systemID = appSystemID;
+  const job = await begin({
+    delegatorSystemID: appSystemID,
+    appEncryption: false,
+  });
+  const request = requestFromAuthorizationJob(job);
+  expect(request.details).toHaveLength(2);
+  expect((await loadAuthorizationReview(job.id)).appEncryption).toBeUndefined();
+  await approveAuthorization(job.id, {selectedIdentity: user});
+  expect(mockProfile).toHaveBeenCalledWith(
+    expect.objectContaining({systemID: appSystemID}),
+    {identityID: job.appId, systemID: appSystemID},
+  );
+  expect(mockGrant.getDelegateSystemID(DEFAULT_VERUS_CHAINID)).toBe(
+    job.systemId,
+  );
+  expect(mockGrant.toPayload().sd).toBe(appSystemID);
+  expect(mockGrant.data.grantID).toBe(
+    deriveAppAuthorizationGrantID(
+      user,
+      {identityID: job.delegateId, systemID: job.systemId},
+      job.appId,
+      request.getRawDataSha256().toString('hex'),
+      appSystemID,
+    ),
+  );
+  mockConfirm.mockResolvedValue(true);
+  await prepareAuthorizationResponse(job.id);
+  const response = await loadPreparedAuthorizationResponse(job.id);
+  expect(response.getDelegatorSystemID()).toBe(appSystemID);
+  expect(response.requestHash).toEqual(request.getRawDataSha256(true));
+  expect(
+    validateAppAuthorizationResponse(response, request, user).outcome,
+  ).toBe(AppAuthorizationOutcome.SUCCESS);
+  expect(response.details).toHaveLength(1);
+  expect(mockEncryptReply).toHaveBeenCalledTimes(1);
+  expect(mockDeriveChannel).not.toHaveBeenCalled();
+});
+
+it.each([false, undefined])(
+  'the merged client verifies the wallet’s encrypted wire response (appEncryption=%p)',
+  async appEncryption => {
+    const {ECPair, networks} = require('@bitgo/utxo-lib');
+    const {VerusIdInterface} = jest.requireActual('verusid-ts-client');
+    mockEncryptReply.mockImplementation(
+      jest.requireActual(
+        '../../deeplink/genericResponse/encryptGenericResponseDetails',
+      ).encryptGenericResponseDetails,
+    );
+    // Only native Sapling and chain reads are substituted. The wallet wraps,
+    // signs, stores and decodes the wire bytes that the client verifies.
+    let wrapped;
+    mockNativeEncrypt.mockImplementation(async (_recipient, hex) => {
+      wrapped = Buffer.from(hex, 'hex');
+      return {
+        encryptedData: 'ab'.repeat(wrapped.length + 16),
+        ephemeralPublicKey: 'ee'.repeat(32),
+      };
+    });
+
+    const job = await begin({delegatorSystemID: address(16), appEncryption});
+    await approveAuthorization(job.id, {selectedIdentity: user});
+    mockConfirm.mockResolvedValue(true);
+    await prepareAuthorizationResponse(job.id);
+    const response = await loadPreparedAuthorizationResponse(job.id);
+    expect(response.detailsAreEncrypted()).toBe(true);
+    expect(response.hasMultiDetails()).toBe(appEncryption !== false);
+    const rpcClient = new VerusIdInterface(
+      user.systemID,
+      'https://unused.invalid',
+    );
+    rpcClient.interface.getIdentity = async () => ({
+      result: {
+        ...mockResponseSigner,
+        status: 'active',
+        blockheight: 50,
+        identity: {
+          ...mockResponseSigner.identity,
+          identityaddress: user.identityID,
+          version: 3,
+          flags: 0,
+          minimumsignatures: 1,
+          primaryaddresses: [
+            ECPair.fromPrivateKeyBuffer(
+              Buffer.alloc(32, 1),
+              networks.verus,
+            ).getAddress(),
+          ],
+        },
+      },
+    });
+    const request = requestFromAuthorizationJob(job);
+    expect(
+      await rpcClient.verifyAppAuthorizationResponse(
+        response,
+        request,
+        user,
+        response.createdAt.toNumber(),
+        () => wrapped,
+      ),
+    ).toBe(true);
+    request.signature.signatureAsVch = Buffer.from('re-signed request');
+    expect(
+      await rpcClient.verifyAppAuthorizationResponse(
+        response,
+        request,
+        user,
+        response.createdAt.toNumber(),
+        () => wrapped,
+      ),
+    ).toBe(false);
+  },
+);
+
+it('resumes remote storage before issuing the grant and reports each storage ID with its chain', async () => {
+  const remoteSystemID = address(16);
+  const storageID = address(8);
+  const selection = {
+    selectedIdentity: user,
+    storageBindings: [user.systemID, remoteSystemID].map(storageSystemID => ({
+      storageIdentity: storageID,
+      storageSystemID,
+      revocationIdentity: address(6),
+      recoveryIdentity: address(7),
+    })),
+  };
+  const prepare = mockPreparePlan.getMockImplementation();
+  mockPreparePlan.mockImplementation(async (...args) => ({
+    ...(await prepare(...args)),
+    storageBindings: args[1].storageBindings,
+    foreignStorageUpdates: [
+      {systemID: remoteSystemID, updates: [{identityID: storageID}]},
+    ],
+  }));
+  const job = await begin({appEncryption: false, requiresSharedStorage: true});
+  let result = await approveAuthorization(job.id, selection);
+  expect(result.status).toBe('waiting_for_storage_confirmation');
+  await approveAuthorization(job.id, selection);
+  expect(mockSubmit).toHaveBeenCalledTimes(1);
+  expect(mockSubmit.mock.calls[0][1].systemID).toBe(remoteSystemID);
+  expect(mockDeriveChannel).not.toHaveBeenCalled();
+
+  mockConfirm.mockResolvedValue(true);
+  result = await approveAuthorization(job.id, selection);
+  expect(result.status).toBe('response_ready');
+  expect(
+    mockSubmit.mock.calls.map(([, options]) => options.receiptKey),
+  ).toEqual([`storage-${remoteSystemID}`, 'grant']);
+  expect(mockPreparePlan).toHaveBeenCalledTimes(1);
+  await prepareAuthorizationResponse(job.id);
+  const response = await loadPreparedAuthorizationResponse(job.id);
+  const details = validateAppAuthorizationResponse(
+    response,
+    requestFromAuthorizationJob(job),
+    user,
+  );
+  expect(
+    details.storageIDs.map(entry => [
+      entry.storageID.toIAddress(),
+      entry.systemID?.toIAddress(),
+    ]),
+  ).toEqual([
+    [storageID, undefined],
+    [storageID, remoteSystemID],
+  ]);
 });
 
 it('checks a no-storage user at selection and again at handoff without a duplicate setup read', async () => {
@@ -436,7 +624,7 @@ it.each([DEFAULT_VERUS_CHAINID, address(3)])(
     });
 
     const [grant, binding] = mockEncrypt.mock.calls[0][1];
-    expect(grant.getSystemID(DEFAULT_VERUS_CHAINID)).toBe(systemID);
+    expect(grant.getDelegateSystemID(DEFAULT_VERUS_CHAINID)).toBe(systemID);
     expect(grant.toPayload().s).toBe(
       systemID === DEFAULT_VERUS_CHAINID ? undefined : systemID,
     );
@@ -489,7 +677,7 @@ it('allows unrelated app updates without replacing the approved baseline', async
   await approveAuthorization(job.id, {selectedIdentity: user});
   const admitted = await getAuthorizationJob(job.id);
   expect(admitted.approvedDelegator.txid).toBe(approved.txid);
-  expect(admitted.expectedGrant.o[0]).toBe(approved.txid);
+  expect(admitted.expectedGrant.dr[0]).toBe(approved.txid);
   mockConfirm.mockResolvedValue(true);
   await prepareAuthorizationResponse(job.id);
   const saved = await getAuthorizationJob(job.id);
@@ -504,7 +692,7 @@ it('accepts the same approved outpoint confirmed at a different block height', a
   });
 
   await approveAuthorization(job.id, {selectedIdentity: user});
-  expect((await getAuthorizationJob(job.id)).expectedGrant.o).toEqual([
+  expect((await getAuthorizationJob(job.id)).expectedGrant.dr).toEqual([
     approved.txid,
     approved.vout,
   ]);
@@ -659,7 +847,15 @@ it('exports only the exact frozen response without preparing or signing again', 
   expect(mockSigningKeys).not.toHaveBeenCalled();
   expect(mockDeliver).not.toHaveBeenCalled();
 
-  mockData.authorizationJobs.jobs[job.id].responseHex += '00';
+  response.requestHash = requestFromAuthorizationJob(job).getRawDataSha256();
+  mockData.authorizationJobs.jobs[job.id].responseHex = response
+    .toBuffer()
+    .toString('hex');
+  await expect(loadPreparedAuthorizationResponse(job.id)).rejects.toThrow(
+    'saved response is invalid',
+  );
+
+  mockData.authorizationJobs.jobs[job.id].responseHex = frozen + '00';
   await expect(loadPreparedAuthorizationResponse(job.id)).rejects.toThrow(
     'saved response is invalid',
   );
@@ -829,10 +1025,13 @@ it('preserves inherited nonroot storage in the same transaction that revokes its
     version: AuthorizationCredential.VERSION_CURRENT,
     flags: AuthorizationCredential.FLAG_CONTAINS_STORAGE_BINDINGS,
     grantID: binding.data.grantID,
-    signingSystemID: user.systemID,
+    delegateSystemID: user.systemID,
     delegateRevision: {txid: mockDelegate.txid, vout: mockDelegate.vout},
     delegatorRevision: {txid: mockDelegator.txid, vout: mockDelegator.vout},
-    storageManifestHash: deriveAppAuthorizationStorageManifest([binding], user.systemID),
+    storageManifestHash: deriveAppAuthorizationStorageManifest(
+      [binding],
+      user.systemID,
+    ),
   });
   const entries = [grant, binding].map((record, index) => ({
     ...recordEntry(record),
@@ -864,7 +1063,11 @@ it('preserves inherited nonroot storage in the same transaction that revokes its
 it('revokes only the selected app instance across user identities in one transaction', async () => {
   const secondUser = {...user, identityID: address(6)};
   const entry = (grantID, appID, delegateID) => ({
-    record: {data: {grantID}},
+    record: {
+      data: {grantID},
+      getDelegateSystemID: () => user.systemID,
+      getDelegatorSystemID: () => user.systemID,
+    },
     identities: {appID, delegateID},
     source: {outerKey: address(9), storedValue: Buffer.from(grantID, 'hex')},
   });
@@ -1276,7 +1479,7 @@ it('notifies with real SDK shared-storage response codecs and retries the exact 
     version: AuthorizationCredential.VERSION_CURRENT,
     flags: AuthorizationCredential.FLAG_CONTAINS_STORAGE_BINDINGS,
     grantID,
-    signingSystemID: job.systemId,
+    delegateSystemID: job.systemId,
     delegateRevision: {
       txid: mockDelegate.txid,
       vout: mockDelegate.vout,
@@ -1319,20 +1522,11 @@ it('notifies with real SDK shared-storage response codecs and retries the exact 
     parentID: mockResponseSigner.identity.parent,
   });
   expect(details.outcome).toBe(AppAuthorizationOutcome.SUCCESS);
-  expect(details.grantID).toBe(grantID);
-  expect(
-    details.storageBindings.map(binding => ({
-      storageID: binding.storageIdentity.toIAddress(),
-      revocationID: binding.revocationIdentity.toIAddress(),
-      recoveryID: binding.recoveryIdentity.toIAddress(),
-    })),
-  ).toEqual([
-    {
-      storageID: storage.storageID,
-      revocationID: storage.revocationID,
-      recoveryID: storage.recoveryID,
-    },
-  ]);
+  expect(response.requestHash).toEqual(request.getRawDataSha256(true));
+  expect(details.storageIDs.map(entry => entry.storageID.toIAddress())).toEqual(
+    [storage.storageID],
+  );
+  expect(details.storageIDs[0].systemID).toBeUndefined();
   expect(response.signature.signatureAsVch.length).toBeGreaterThan(0);
 
   mockDeliver
@@ -1543,7 +1737,7 @@ it.each(['prepared', 'broadcast_unknown', 'submitted'])(
     });
     const saved = await getAuthorizationJob(job.id);
     expect(saved.transactions.grant).toEqual(grant);
-    expect(saved.outcome).not.toBe(AppAuthorizationOutcome.CANCELLED);
+    expect(saved.outcome).not.toBe(AppAuthorizationOutcome.REJECTED);
     await expect(prepareAuthorizationResponse(job.id)).rejects.toThrow(
       'stopped locally',
     );
@@ -1619,9 +1813,8 @@ it('a signed cancellation response never includes a grant or storage-completion 
   const response = new GenericResponse();
   response.fromBuffer(Buffer.from(saved.responseHex, 'hex'));
   const detail = response.details[0].data;
-  expect(detail.outcome).toBe(AppAuthorizationOutcome.CANCELLED);
-  expect(detail.grantID).toBeUndefined();
-  expect(detail.storageBindings).toBeUndefined();
+  expect(detail.outcome).toBe(AppAuthorizationOutcome.REJECTED);
+  expect(detail.storageIDs).toBeUndefined();
   expect(response.signature.signatureAsVch.length).toBeGreaterThan(0);
   expect(mockSubmit).not.toHaveBeenCalled();
   expect(mockConfirm).not.toHaveBeenCalled();
@@ -1688,7 +1881,7 @@ const beginCombinedCompletion = async () => {
     version: AuthorizationCredential.VERSION_CURRENT,
     flags: AuthorizationCredential.FLAGS_NONE,
     grantID,
-    signingSystemID: job.systemId,
+    delegateSystemID: job.systemId,
     delegateRevision: {
       txid: mockDelegate.txid,
       vout: mockDelegate.vout,
@@ -2007,7 +2200,7 @@ it.each(['cancelled', 'expired'])(
       if (reason === 'cancelled')
         await updateAuthorizationJob(
           id,
-          {status: 'cancelled', outcome: AppAuthorizationOutcome.CANCELLED},
+          {status: 'cancelled', outcome: AppAuthorizationOutcome.REJECTED},
           context,
         );
       else
