@@ -1,4 +1,5 @@
 import {
+  AppAuthorizationResponseOrdinalVDXFObject,
   AppEncryptionResponseOrdinalVDXFObject,
 } from 'verus-typescript-primitives';
 import {URL} from 'react-native-url-polyfill';
@@ -17,6 +18,9 @@ export const responseContainsPlaintextAppEncryptionResponse = response => {
 };
 
 export const assertNoPlaintextAppEncryptionResponse = response => {
+  if (response?.details?.some(detail => detail instanceof AppAuthorizationResponseOrdinalVDXFObject)) {
+    throw new Error('App authorization replies must be encrypted.');
+  }
   // Viewing keys also grant channel access and must never be delivered in plaintext.
   if (responseContainsPlaintextAppEncryptionResponse(response)) {
     throw new Error(
