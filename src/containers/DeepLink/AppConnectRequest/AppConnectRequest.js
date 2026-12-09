@@ -895,6 +895,7 @@ function AppConnectRequestContent({route, navigation}) {
   // The sheet remembers the request and session it was opened for; a
   // confirmation that arrives after either changed does nothing.
   const [cancelSheet, setCancelSheet] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const cancelTarget = useRef(null);
   const cancel = () => {
     cancelTarget.current = {jobId, context: localContext};
@@ -1445,6 +1446,10 @@ function AppConnectRequestContent({route, navigation}) {
   const feeStage = stage === 'fees' || stage === 'submitting' ||
     (stage === 'preparing' && !feeReview);
   const compactCard = feeStage || resultStage;
+  // A result sheet can arrive without a user action while preparing, sending
+  // or waiting, so the requester details stay closed then; a details sheet
+  // that is still closing holds the result sheet back until it is gone.
+  const detailsLocked = stage === 'preparing' || stage === 'submitting' || stage === WAITING;
 
   return (
     <SafeAreaView edges={['top', 'left', 'right']} style={[styles.screen, {backgroundColor: theme.colors.background}]}>
@@ -1476,6 +1481,8 @@ function AppConnectRequestContent({route, navigation}) {
               responderName={user || 'No VerusID chosen'}
               sections={requestSections}
               closeDetails={resultStage}
+              requesterPressable={!detailsLocked}
+              onDetailsOpenChange={setDetailsOpen}
               style={styles.cardGroup}
             />
           ) : (
@@ -1485,6 +1492,8 @@ function AppConnectRequestContent({route, navigation}) {
                 requester={requester}
                 sections={requestSections}
                 closeDetails={resultStage}
+                requesterPressable={!detailsLocked}
+                onDetailsOpenChange={setDetailsOpen}
                 showResponder
                 responderWord="to"
                 responderName={user}
@@ -1751,7 +1760,7 @@ function AppConnectRequestContent({route, navigation}) {
       </SelectionSheet>
 
       <ConnectStatusSheet
-        visible={!!resultSheet && focused && !anySheetOpen}
+        visible={!!resultSheet && focused && !anySheetOpen && !detailsOpen}
         mark={confirmingInSheet ? null : resultSheet?.mark}
         busyLabel={resultSheet?.busyLabel}
         title={confirmingInSheet ? cancelCopy.title : resultSheet?.title}

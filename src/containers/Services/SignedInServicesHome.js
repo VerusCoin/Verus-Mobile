@@ -19,7 +19,7 @@ import {normalizeGiftCardServiceData} from '../../utils/giftCard/giftCard';
 import {useAuthorizationIdentities} from '../../hooks/useAuthorizationIdentities';
 import {getAppEncryptionSessionKey} from '../../utils/deeplink/appEncryptionSession';
 import {captureAuthorizationContext} from '../../utils/appAuthorization/jobs';
-import {loadConnectedApps} from '../../utils/appAuthorization/connectedApps';
+import {invalidateConnectedApps, loadConnectedApps} from '../../utils/appAuthorization/connectedApps';
 
 const GRID_COLUMNS = 2;
 const TILE_ICON_SIZE = 24;
@@ -102,9 +102,21 @@ const useConnectedAppsCount = hasLocalConnectedApps => {
   );
   const identities = useAuthorizationIdentities(context, 0, true);
   const [count, setCount] = useState(null);
+  // The engine keeps the inventory for a minute. Coming back to Services drops
+  // that copy so a connect or disconnect confirmed elsewhere shows at once; the
+  // old count stays on screen until the new one arrives.
+  const [focusReads, setFocusReads] = useState(0);
+  useFocusEffect(
+    useCallback(() => {
+      invalidateConnectedApps();
+      setFocusReads(reads => reads + 1);
+    }, []),
+  );
   useEffect(() => {
     // A new session or inventory starts unknown, never with an old count.
     setCount(null);
+  }, [context, hasLocalConnectedApps, identities]);
+  useEffect(() => {
     if (hasLocalConnectedApps == null) return undefined;
     // Without linked VerusIDs or local records there is nothing to count.
     // With local records the inventory is still being read.
@@ -124,7 +136,7 @@ const useConnectedAppsCount = hasLocalConnectedApps => {
     return () => {
       active = false;
     };
-  }, [context, hasLocalConnectedApps, identities]);
+  }, [context, focusReads, hasLocalConnectedApps, identities]);
   return count;
 };
 
