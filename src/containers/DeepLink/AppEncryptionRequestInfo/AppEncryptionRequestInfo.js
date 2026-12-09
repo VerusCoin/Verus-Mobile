@@ -2,6 +2,7 @@ import {getAppEncryptionSessionKey} from '../../../utils/deeplink/appEncryptionS
 import VrpcProvider from '../../../utils/vrpc/vrpcInterface';
 import {appEncryptionIdentityMatchesConstraints, getAppEncryptionIdentityConstraints} from '../../../utils/deeplink/validator/appEncryptionIdentityConstraints';
 import {useRequestBackHandler} from '../useRequestNavigation';
+import {isEqual} from 'lodash';
 import React, {
   useCallback,
   useEffect,
@@ -161,6 +162,12 @@ const findPreferredIdentity = ({
   return identities[0] || null;
 };
 
+// Preserve legacy root-chain key casing. PBaaS identifiers stay exact.
+const normalizeLinkedIdChains = linkedIds =>
+  Object.fromEntries(Object.entries(linkedIds || {}).map(([chain, ids]) => [
+    Object.values(ROOT_CHAIN_BY_NETWORK).find(root => root.toLowerCase() === chain.toLowerCase()) || chain, ids,
+  ]));
+
 const cloneGenericResponse = response => {
   const baseResponse = new GenericResponse();
 
@@ -183,6 +190,8 @@ const AppEncryptionRequestInfoContent = props => {
     signerSystemID,
     signerSystemName,
     signerIdentityID,
+    appOrDelegatorID,
+    appOrDelegatorFqn,
     sigtime,
     derivationNumber,
     secondaryDerivationNumber,
@@ -231,7 +240,6 @@ const AppEncryptionRequestInfoContent = props => {
     activeAccount != null &&
     accountIsTestnet(activeAccount) === requestIsTestnet;
   const requestHex = request.toBuffer().toString('hex');
-  const linkedIdsVersion = JSON.stringify(encryptedIds);
   const requestIdentityChainId = requestIsTestnet
     ? ROOT_CHAIN_BY_NETWORK.testnet
     : ROOT_CHAIN_BY_NETWORK.mainnet;
@@ -253,7 +261,7 @@ const AppEncryptionRequestInfoContent = props => {
   );
   const [linkedIdentityData, setLinkedIdentityData] = useState(null);
   const [parentData, setParentData] = useState(null);
-  const linkedIdsLoaded = activeAccountMatchesRequest && linkedIdentityData?.source === encryptedIds;
+  const linkedIdsLoaded = activeAccountMatchesRequest && linkedIdentityData != null;
   const allLinkedIds = useMemo(() => linkedIdsLoaded ? linkedIdentityData.ids : {}, [linkedIdsLoaded, linkedIdentityData]);
   const constraints = useMemo(() => {
     try { return getAppEncryptionIdentityConstraints(request); }
@@ -266,14 +274,14 @@ const AppEncryptionRequestInfoContent = props => {
     for (const [chain, ids] of Object.entries(allLinkedIds)) {
       let coin;
       try { coin = CoinDirectory.findCoinObj(chain); } catch (_) { continue; }
-      if (!coin || !!coin.testnet !== requestIsTestnet) continue;
+      if (!coin || coin.system_id !== signerSystemID || !!coin.testnet !== requestIsTestnet) continue;
       eligible[chain] = Object.fromEntries(Object.entries(ids).filter(([identityID]) =>
         appEncryptionIdentityMatchesConstraints(constraints, {
           identityID, systemID: coin.system_id, parentID: parentData?.ids[`${chain}:${identityID}`],
         })));
     }
     return eligible;
-  }, [allLinkedIds, constraints, parentData, parentScope, requestIsTestnet]);
+  }, [allLinkedIds, constraints, parentData, parentScope, requestIsTestnet, signerSystemID]);
   const [selectedIdentity, setSelectedIdentity] = useState(null);
   const [identitySheetVisible, setIdentitySheetVisible] = useState(false);
   const [processing, setProcessing] = useState(false);
@@ -331,7 +339,7 @@ const AppEncryptionRequestInfoContent = props => {
       await Promise.all(Object.keys(allLinkedIds).map(async chain => {
         let coin;
         try { coin = CoinDirectory.findCoinObj(chain); } catch (_) { return; }
-        if (!coin?.vrpc_endpoints?.[0] || !!coin.testnet !== requestIsTestnet) return;
+        if (!coin?.vrpc_endpoints?.[0] || coin.system_id !== signerSystemID || !!coin.testnet !== requestIsTestnet) return;
         try { VrpcProvider.initEndpoint(coin.system_id, coin.vrpc_endpoints[0]); }
         catch (_) { return; }
         await Promise.all(Object.keys(allLinkedIds[chain]).map(async id => {
@@ -345,7 +353,7 @@ const AppEncryptionRequestInfoContent = props => {
     };
     if (linkedIdsLoaded && constraints?.parentIDs.size > 0) load();
     return () => {active = false;};
-  }, [parentScope, linkedIdsLoaded, requestIsTestnet, sessionKey]);
+  }, [parentScope, linkedIdsLoaded, requestIsTestnet, sessionKey, signerSystemID]);
 
   const loadLinkedIds = useCallback(async isCurrent => {
     const shouldApply = () =>
@@ -356,18 +364,19 @@ const AppEncryptionRequestInfoContent = props => {
       const verusIdServiceData = await requestServiceStoredData(
         VERUSID_SERVICE_ID,
       );
-      // Preserve legacy root-chain key casing. PBaaS identifiers stay exact.
-      const nextLinkedIds = Object.fromEntries(Object.entries(verusIdServiceData.linked_ids || {}).map(([chain, ids]) => [
-        Object.values(ROOT_CHAIN_BY_NETWORK).find(root => root.toLowerCase() === chain.toLowerCase()) || chain, ids,
-      ]));
+      const nextLinkedIds = normalizeLinkedIdChains(verusIdServiceData.linked_ids);
 
-      if (shouldApply()) setLinkedIdentityData({source: encryptedIds, ids: nextLinkedIds});
+      // Authorization receipts share this encrypted service. Only changed
+      // linked identities invalidate an approval, not unrelated ciphertext.
+      if (shouldApply()) setLinkedIdentityData(previous => (
+        isEqual(previous?.ids, nextLinkedIds) ? previous : {ids: nextLinkedIds}
+      ));
       return nextLinkedIds;
     } catch (e) {
-      if (shouldApply()) setLinkedIdentityData({source: encryptedIds, ids: {}});
+      if (shouldApply()) setLinkedIdentityData({ids: {}});
       return {};
     }
-  }, [encryptedIds, sessionKey]);
+  }, [sessionKey]);
 
   const loadLinkedIdsAndSelect = useCallback(
     async ({
@@ -704,7 +713,6 @@ const AppEncryptionRequestInfoContent = props => {
         try {
           return mounted.current && currentReview.current === review && activeApproval.current === approval &&
             getAppEncryptionSessionKey(Store.getState()) === sessionKey &&
-            JSON.stringify(Store.getState().services.stored[VERUSID_SERVICE_ID]) === linkedIdsVersion &&
             request.toBuffer().toString('hex') === requestHex;
         } catch (_) { return false; }
       },
@@ -726,6 +734,18 @@ const AppEncryptionRequestInfoContent = props => {
         responseSignerSystemID: coinObj.system_id, assertActive: approval.assertActive,
       });
       approval.assertActive();
+      const currentIds = normalizeLinkedIdChains(
+        (await requestServiceStoredData(VERUSID_SERVICE_ID)).linked_ids,
+      );
+      approval.assertActive();
+      setLinkedIdentityData(previous => (
+        isEqual(previous?.ids, currentIds) ? previous : {ids: currentIds}
+      ));
+      if (!Object.prototype.hasOwnProperty.call(
+        currentIds[selectedIdentity.chainId] || {}, selectedIdentity.iAddress,
+      )) {
+        throw Object.assign(new Error('The selected identity is no longer linked.'), {code: SESSION_CHANGED});
+      }
       updatedResponse.details = [...(updatedResponse.details || []), responseDetail];
       updatedResponse.setFlags();
       await next(updatedResponse, [detailIndex], {
@@ -919,6 +939,7 @@ const AppEncryptionRequestInfoContent = props => {
         <RequestCard
           action="wants you to share an encryption address"
           requester={{request, signerFqn, signerIdentityID, signerSystemID, signerSystemName: systemLabel, sigtime,
+            appOrDelegatorID, appOrDelegatorFqn,
             loadVerusId: loadSignerVerusId, loadFriendlyNames: loadSignerFriendlyNames}}
           sections={requestDetailsSections}
           showResponder={showSelectedIdentityCard || (activeAccountMatchesRequest && !selectedIdentity)}

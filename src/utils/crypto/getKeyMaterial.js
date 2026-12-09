@@ -19,6 +19,13 @@ const MISSING_KEY_MESSAGE =
   `No Z recovery secret has been set up. ` +
   `Set up a Z recovery secret in Settings > ${PROFILE_SECURITY_SETTINGS_LABEL}, then open the request again.`;
 
+// Check the profile's key record without prompting for its spending key.
+export const assertShieldedSeedConfigured = (account, coinId) => {
+  if (!account?.keys?.[coinId]?.[DLIGHT_PRIVATE]) {
+    throw new Error(MISSING_KEY_MESSAGE);
+  }
+};
+
 /**
  * Gets an extended spending key for zGetEncryptionAddress.
  * The stored key may be bech32-encoded (secret-extended-key-main...).
@@ -35,8 +42,8 @@ export const getKeyMaterial = async (systemID, requestContext = null) => {
 
   const { activeAccount, sessionKey } = store.getState().authentication;
 
-  if (activeAccount && sessionKey && !activeAccount.keys?.[coinObj.id]?.[DLIGHT_PRIVATE]) {
-    throw new Error(MISSING_KEY_MESSAGE);
+  if (activeAccount && sessionKey) {
+    assertShieldedSeedConfigured(activeAccount, coinObj.id);
   }
 
   // Authentication and session errors must retain their original meaning.

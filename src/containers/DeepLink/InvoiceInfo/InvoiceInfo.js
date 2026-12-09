@@ -60,6 +60,8 @@ const InvoiceInfo = props => {
     cancel,
     signerFqn,
     signerSystemID,
+    appOrDelegatorID,
+    appOrDelegatorFqn,
     currencyDefinition,
     amountDisplay,
     destinationDisplay,
@@ -272,6 +274,8 @@ const InvoiceInfo = props => {
     signerSystemID,
     signerSystemName: signerChain,
     sigtime,
+    appOrDelegatorID,
+    appOrDelegatorFqn,
   };
   const requesterSections = [{title: 'Invoice', rows: [
     {label: 'Currency', value: currency},

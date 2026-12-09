@@ -1,4 +1,4 @@
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {TouchableOpacity, View} from 'react-native';
 import {Text} from 'react-native-paper';
 import {Check, ChevronDown, ChevronRight} from 'lucide-react-native';
@@ -26,6 +26,7 @@ const RequestCard = ({
   responderWord = 'as',
   showResponder = false,
   onPressResponder,
+  closeDetails = false,
   style,
 }) => {
   const theme = useOnboardingTheme();
@@ -34,6 +35,10 @@ const RequestCard = ({
   const rowHeight = useButtonHeight('primary', compact ? 48 : 56);
   const [detailsVisible, setDetailsVisible] = useState(false);
   const [responderWraps, setResponderWraps] = useState(false);
+  // Optional: the caller closes the details sheet, e.g. when a result sheet opens.
+  useEffect(() => {
+    if (closeDetails) setDetailsVisible(false);
+  }, [closeDetails]);
   const source = useRequestRequester(requester);
   const request = requester.request;
   const delivery = getGenericRequestDeliveryInfo(request);

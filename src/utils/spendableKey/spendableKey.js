@@ -1,7 +1,8 @@
 import BigNumber from 'bignumber.js';
-import {captureIdentityUpdateContext, assertIdentityUpdateContext, validateIdentityUpdateContext, assertIdentityUpdateSigningAuthority} from '../identityUpdate/verifiedSubmission';
+import {captureIdentityUpdateContext, assertIdentityUpdateContext, validateIdentityUpdateContext, inspectIdentityUpdateContext} from '../identityUpdate/verifiedSubmission';
 import {
   EVALS,
+  IdentityScript,
   SpendableKeyDetailsOrdinalVDXFObject,
 } from 'verus-typescript-primitives';
 import {
@@ -17,11 +18,18 @@ import {coinsList} from '../CoinData/CoinsList';
 import {deriveKeyPair} from '../keys';
 import {IS_PBAAS, VRPC} from '../constants/intervalConstants';
 import {coinsToSats, satsToCoins} from '../math';
+import {convertFqnToDisplayFormat} from '../fullyqualifiedname';
 import {
   getAddressDeltas,
   getAddressUtxos,
   getInfo,
 } from '../api/channels/vrpc/callCreators';
+import {
+  getFundingPrevouts,
+  getUsedUtxos,
+  getSignedFundingUtxos,
+  isSupportedFundingUtxo,
+} from '../api/channels/vrpc/requests/getAddressUtxos';
 import {
   getFriendlyNameMap,
   getIdentity,
@@ -29,9 +37,11 @@ import {
 import {
   createUpdateIdentityWithCurrencyTransferTx,
   createUpdateIdentityTxWithUtxos,
+  extractIdOutputFromTx,
   getUpdatableIdentity,
   signUpdateIdentityTx,
 } from '../api/channels/verusid/requests/updateIdentity';
+import {identityOutputAmounts} from '../identityManagement/identityFunds';
 import {
   seedDetailsOrdinalToMnemonic,
   seedDetailsRequiresPassword,
@@ -46,6 +56,9 @@ import {
   verifyPendingIdentityFundingAtActiveHeight,
 } from './durableBroadcast';
 import {
+  assertGiftIdentitySupported,
+  checkGiftFundingFees,
+  giftIdentityControlError,
   getCurrencyDisplay,
   getIdentityFromResult,
   getIdentityPrimaryAddresses,
@@ -115,7 +128,11 @@ const getIdentityAuthorityAddresses = identity => {
   return addresses;
 };
 
-const getIdentityAuthorityNames = async (systemId, identityResult) => {
+const getIdentityAuthorityNames = async (
+  systemId,
+  identityResult,
+  nameLookups,
+) => {
   const identity = getIdentityFromResult(identityResult);
   const authorityAddresses = getIdentityAuthorityAddresses(identity);
 
@@ -126,6 +143,7 @@ const getIdentityAuthorityNames = async (systemId, identityResult) => {
       systemId,
       identityResult,
       [...authorityAddresses],
+      nameLookups,
     );
 
     return authorityAddresses.reduce((mappedNames, authorityAddress) => {
@@ -146,6 +164,21 @@ const enrichIdentityResult = async (systemId, identityResult) => {
   const identityAddress = getIdentityAddress(identity);
 
   if (!identity || !identityAddress) return identityResult;
+
+  // Address discovery already returns these fields. Fetch missing metadata
+  // once per identity, rather than reloading complete records.
+  if (
+    getIdentityFullName(identityResult, identity) &&
+    identityResult.txid &&
+    Number.isInteger(identityResult.vout) &&
+    Number.isInteger(identityResult.blockheight) &&
+    identityResult.status &&
+    (identity.minimumsignatures ?? identity.minimumSignatures) != null &&
+    (identity.recoveryauthority || identity.recoveryAuthority) &&
+    (identity.revocationauthority || identity.revocationAuthority) &&
+    getIdentityPrimaryAddresses(identity).length > 0
+  )
+    return {...identityResult, identity};
 
   try {
     const identityRes = await getIdentity(systemId, identityAddress);
@@ -170,29 +203,37 @@ const enrichIdentityResult = async (systemId, identityResult) => {
       },
       txid: identityResult.txid || directResult.txid,
       vout:
-        identityResult.vout == null
-          ? directResult.vout
-          : identityResult.vout,
+        identityResult.vout == null ? directResult.vout : identityResult.vout,
     };
 
-    return {
-      ...enrichedIdentityResult,
-      authorityNames: await getIdentityAuthorityNames(
-        systemId,
-        enrichedIdentityResult,
-      ),
-    };
+    return enrichedIdentityResult;
   } catch (e) {
     console.warn(e.message);
     return identityResult;
   }
 };
 
-const enrichIdentityResults = (systemId, identityResults) => {
-  return Promise.all(
+const enrichIdentityResults = async (systemId, identityResults) => {
+  const records = await Promise.all(
     identityResults.map(identityResult =>
       enrichIdentityResult(systemId, identityResult),
     ),
+  );
+  // The user identity often controls both storage authorities. Resolve its name
+  // once from the gift inventory and share unknown-name reads across all IDs.
+  const names = {names: {}, pending: new Map()};
+  for (const record of records) {
+    const identity = getIdentityFromResult(record);
+    const fullName = getIdentityFullName(record, identity);
+    if (fullName)
+      names.names[getIdentityAddress(identity)] =
+        convertFqnToDisplayFormat(fullName);
+  }
+  return Promise.all(
+    records.map(async record => ({
+      ...record,
+      authorityNames: await getIdentityAuthorityNames(systemId, record, names),
+    })),
   );
 };
 
@@ -265,14 +306,10 @@ const getUtxoNativeSatoshis = (systemId, utxo) => {
     : getCurrencyValueSats(nativeCurrencyValue);
 };
 
-const hasPositiveNonNativeCurrencyValue = (systemId, currencyValues = {}) => {
-  return Object.keys(currencyValues).some(currencyId => {
-    return (
-      currencyId !== systemId &&
-      getCurrencyValueSats(currencyValues[currencyId]).isGreaterThan(0)
-    );
-  });
-};
+const hasPositiveNonNativeCurrencyValue = (systemId, currencyValues = {}) =>
+  Object.entries(currencyValues).some(([currencyId, value]) =>
+    currencyId !== systemId && BigNumber(value).isGreaterThan(0),
+  );
 
 const isNativeUtxo = systemId => utxo => {
   return (
@@ -329,7 +366,13 @@ const selectUtxosForAmount = (
   const selected = [];
   let total = BigNumber(0);
 
-  for (const utxo of utxos) {
+  // Spend the small fee outputs first, regardless of RPC ordering. The larger
+  // remainder must stay available for the final identity and asset transfer.
+  const candidates = [...utxos].sort((left, right) =>
+    getUtxoSats(left).comparedTo(getUtxoSats(right)),
+  );
+
+  for (const utxo of candidates) {
     selected.push(utxo);
     total = total.plus(getUtxoSats(utxo));
 
@@ -339,23 +382,6 @@ const selectUtxosForAmount = (
   }
 
   return null;
-};
-
-const getUsedUtxos = (txHex, candidates) => {
-  const tx = Transaction.fromHex(txHex, networks.verus);
-
-  return tx.ins.map(input => {
-    const txid = Buffer.from(input.hash).reverse().toString('hex');
-    const found = candidates.find(
-      utxo => utxo.txid === txid && utxo.outputIndex === input.index,
-    );
-
-    if (!found) {
-      throw new Error(`Cannot find transaction input ${txid}:${input.index}`);
-    }
-
-    return found;
-  });
 };
 
 const removeUtxos = (utxos, used) => {
@@ -672,7 +698,7 @@ const getClaimableIdentities = (identityResults, claimAddress) => {
         identity.minimumsignatures || identity.minimumSignatures || 0,
       );
       const active = result.status == null || result.status === 'active';
-      let unsupportedReason = null;
+      let unsupportedReason = giftIdentityControlError(identity);
 
       if (!active) {
         unsupportedReason = 'Identity is not active.';
@@ -692,7 +718,7 @@ const getClaimableIdentities = (identityResults, claimAddress) => {
     });
 };
 
-const getClaimableIdentitiesFromUtxos = async (systemId, utxos, claimAddress) => {
+const getIdentityResultsFromUtxos = (systemId, utxos) => {
   const identityResults = [];
 
   for (const utxo of utxos) {
@@ -724,37 +750,32 @@ const getClaimableIdentitiesFromUtxos = async (systemId, utxos, claimAddress) =>
     }
   }
 
-  const enrichedIdentityResults = await enrichIdentityResults(
-    systemId,
-    identityResults,
-  );
-
-  return getClaimableIdentities(
-    enrichedIdentityResults,
-    claimAddress,
-  );
+  return identityResults;
 };
 
-const mergeIdentityClaims = (...identityLists) => {
+const mergeIdentityResults = (...identityLists) => {
   const byAddress = new Map();
 
   for (const identityList of identityLists) {
-    for (const identity of identityList) {
-      if (!identity.identityAddress) continue;
-      const previous = byAddress.get(identity.identityAddress) || {};
-
-      byAddress.set(identity.identityAddress, {
+    for (const result of identityList) {
+      const identity = getIdentityFromResult(result);
+      const address = getIdentityAddress(identity);
+      if (!address) continue;
+      const previous = byAddress.get(address);
+      byAddress.set(address, {
         ...previous,
-        ...identity,
-        result: {
-          ...(previous.result || {}),
-          ...(identity.result || {}),
-        },
+        ...result,
+        fullyqualifiedname:
+          result.fullyqualifiedname || previous?.fullyqualifiedname,
+        txid: result.txid || previous?.txid,
+        vout: result.vout ?? previous?.vout,
+        blockheight: result.blockheight ?? previous?.blockheight,
+        identity: {...getIdentityFromResult(previous), ...identity},
       });
     }
   }
 
-  return Array.from(byAddress.values());
+  return [...byAddress.values()];
 };
 
 export const spendableKeyDetailsRequiresPassword = spendableKeyOrdinal => {
@@ -814,11 +835,7 @@ export const discoverSpendableKeyClaims = async ({
   const {
     systems: scanSystems,
     scanUniverseComplete: selectedScanUniverseComplete,
-  } = getScanSystems(
-    requestIsTestnet,
-    activeCoinsForUser,
-    includeKnownSystems,
-  );
+  } = getScanSystems(requestIsTestnet, activeCoinsForUser, includeKnownSystems);
   const cachedSystemsById = new Map(
     (cachedSystems || []).map(system => [system.systemId, system]),
   );
@@ -840,58 +857,58 @@ export const discoverSpendableKeyClaims = async ({
     const claimAddress = keyPair.addresses && keyPair.addresses[0];
 
     if (!claimAddress || !keyPair.privKey) {
-      throw new Error(`Unable to derive spendable key address for ${coinObj.display_ticker || coinObj.id}.`);
+      throw new Error(
+        `Unable to derive spendable key address for ${coinObj.display_ticker || coinObj.id}.`,
+      );
     }
 
-    const utxosRes = await getAddressUtxos(coinObj.system_id, [claimAddress], true);
+    // These independent indexes cover different assets. Read both together,
+    // keeping identity lookup failures visible to the complete-scan check.
+    const [utxosRes, identityLookup] = await Promise.all([
+      getAddressUtxos(coinObj.system_id, [claimAddress], true),
+      getIdentitiesWithPrimaryAddress(coinObj.system_id, claimAddress).then(
+        result => ({result}),
+        error => ({error}),
+      ),
+    ]);
     if (utxosRes.error) throw new Error(utxosRes.error.message);
 
     const spendableUtxos = (utxosRes.result || []).filter(utxo =>
       isSpendableUtxo(coinObj.system_id, utxo),
     );
 
-    const identitiesFromUtxos = await getClaimableIdentitiesFromUtxos(
+    const identitiesFromUtxos = getIdentityResultsFromUtxos(
       coinObj.system_id,
       utxosRes.result || [],
-      claimAddress,
     );
-    let identitiesFromRpc = [];
-    let identityLookupError = null;
-    let identityLookupSucceeded = false;
-
-    try {
-      const identityResults = await getIdentitiesWithPrimaryAddress(
-        coinObj.system_id,
-        claimAddress,
-      );
-      const enrichedIdentityResults = await enrichIdentityResults(
-        coinObj.system_id,
-        identityResults,
-      );
-      identitiesFromRpc = getClaimableIdentities(
-        enrichedIdentityResults,
-        claimAddress,
-      );
-      identityLookupSucceeded = true;
-    } catch (e) {
-      identityLookupError = e?.message || String(e || 'Identity lookup failed.');
-      console.warn(identityLookupError);
-    }
+    const identitiesFromRpc = identityLookup.result || [];
+    const identityLookupSucceeded = Array.isArray(identityLookup.result);
+    const identityLookupError = identityLookupSucceeded
+      ? null
+      : identityLookup.error?.message ||
+        String(identityLookup.error || 'Identity lookup failed.');
+    if (identityLookupError) console.warn(identityLookupError);
+    const uniqueIdentities = mergeIdentityResults(
+      identitiesFromUtxos,
+      identitiesFromRpc,
+    );
+    const enriched = await enrichIdentityResults(
+      coinObj.system_id,
+      uniqueIdentities,
+    );
     const identities = await Promise.all(
-      mergeIdentityClaims(identitiesFromUtxos, identitiesFromRpc).map(
-        async identity => {
-          const identityUtxos = await getIdentityTransferUtxos(
-            coinObj.system_id,
-            identity.identityAddress,
-            spendableUtxos,
-          );
+      getClaimableIdentities(enriched, claimAddress).map(async identity => {
+        const identityUtxos = await getIdentityTransferUtxos(
+          coinObj.system_id,
+          identity.identityAddress,
+          spendableUtxos,
+        );
 
-          return {
-            ...identity,
-            utxos: identityUtxos,
-          };
-        },
-      ),
+        return {
+          ...identity,
+          utxos: identityUtxos,
+        };
+      }),
     );
     const balanceMap = sumUtxoBalances(coinObj.system_id, spendableUtxos);
 
@@ -987,10 +1004,9 @@ export const discoverSpendableKeyAddressClaims = async ({
       isSpendableUtxo(coinObj.system_id, utxo),
     );
 
-    const identitiesFromUtxos = await getClaimableIdentitiesFromUtxos(
+    const identitiesFromUtxos = getIdentityResultsFromUtxos(
       coinObj.system_id,
       utxosRes.result || [],
-      claimAddress,
     );
     let identitiesFromRpc = [];
     let identityLookupError = null;
@@ -1000,20 +1016,12 @@ export const discoverSpendableKeyAddressClaims = async ({
         coinObj.system_id,
         claimAddress,
       );
-      const enrichedIdentityResults = await enrichIdentityResults(
-        coinObj.system_id,
-        identityResults,
-      );
-      identitiesFromRpc = getClaimableIdentities(
-        enrichedIdentityResults,
-        claimAddress,
-        coinObj.system_id,
-      );
+      identitiesFromRpc = identityResults;
     } catch (e) {
       identityLookupError = e.message;
       console.warn(e.message);
     }
-    let identitiesFromExpected = [];
+    const identitiesFromExpected = [];
     const expectedIdentitiesForSystem = (expectedIdentities || []).filter(
       identity =>
         identity &&
@@ -1022,6 +1030,15 @@ export const discoverSpendableKeyAddressClaims = async ({
     );
 
     for (const expectedIdentity of expectedIdentitiesForSystem) {
+      if (
+        [...identitiesFromUtxos, ...identitiesFromRpc].some(
+          found =>
+            getIdentityAddress(getIdentityFromResult(found)) ===
+            expectedIdentity.identityAddress,
+        )
+      )
+        continue;
+
       try {
         const identityRes = await getIdentity(
           coinObj.system_id,
@@ -1030,36 +1047,44 @@ export const discoverSpendableKeyAddressClaims = async ({
 
         if (identityRes.error) throw new Error(identityRes.error.message);
 
-        identitiesFromExpected.push(
-          ...getClaimableIdentities(
-            [identityRes.result],
-            claimAddress,
-            coinObj.system_id,
-          ),
-        );
+        identitiesFromExpected.push(identityRes.result);
       } catch (e) {
         console.warn(e.message);
       }
     }
 
+    const uniqueIdentities = mergeIdentityResults(
+      identitiesFromUtxos,
+      identitiesFromRpc,
+      identitiesFromExpected,
+    );
+    // Expected identities are display hints from the saved funding history;
+    // their names may fill gaps, but never replace discovered identity state.
+    for (const record of uniqueIdentities) {
+      if (!record.fullyqualifiedname) {
+        record.fullyqualifiedname = expectedIdentitiesForSystem.find(
+          expected =>
+            expected.identityAddress === getIdentityAddress(record.identity),
+        )?.fullyQualifiedName;
+      }
+    }
+    const enriched = await enrichIdentityResults(
+      coinObj.system_id,
+      uniqueIdentities,
+    );
     const identities = await Promise.all(
-      mergeIdentityClaims(
-        identitiesFromUtxos,
-        identitiesFromRpc,
-        identitiesFromExpected,
-      ).map(async identity => {
-          const identityUtxos = await getIdentityTransferUtxos(
-            coinObj.system_id,
-            identity.identityAddress,
-            spendableUtxos,
-          );
+      getClaimableIdentities(enriched, claimAddress).map(async identity => {
+        const identityUtxos = await getIdentityTransferUtxos(
+          coinObj.system_id,
+          identity.identityAddress,
+          spendableUtxos,
+        );
 
-          return {
-            ...identity,
-            utxos: identityUtxos,
-          };
-        },
-      ),
+        return {
+          ...identity,
+          utxos: identityUtxos,
+        };
+      }),
     );
     const balanceMap = sumUtxoBalances(coinObj.system_id, spendableUtxos);
 
@@ -1234,9 +1259,6 @@ const getIdentityBalanceOutputSummaries = (
       amount: satsToCoins(sats).toString(),
     }));
 };
-
-
-
 const getIdentityUtxosUsed = (identity, usedUtxos) => {
   const identityUtxoKeys = new Set((identity.utxos || []).map(utxoKey));
 
@@ -1248,10 +1270,19 @@ const buildSweepTransaction = async ({
   destinationAddress,
   availableUtxos,
 }) => {
+  if (!availableUtxos.length) return null;
+
+  // The address index supplies candidates. Build every currency payment from
+  // the scripts that will be signed, including any unreported reserves.
+  const fundingUtxos = getSignedFundingUtxos(
+    system.systemId,
+    availableUtxos,
+    system.claimAddress,
+  );
   const {feeCoins, feeSats, outputs} = getSweepOutputPlan({
     system,
     destinationAddress,
-    availableUtxos,
+    availableUtxos: fundingUtxos,
   });
 
   if (outputs.length === 0) return null;
@@ -1267,7 +1298,7 @@ const buildSweepTransaction = async ({
 
   const fundRes = await VrpcProvider.getEndpoint(system.systemId).fundRawTransaction(
     unfundedTxHex,
-    availableUtxos.map(utxo => ({
+    fundingUtxos.map(utxo => ({
       voutnum: utxo.outputIndex,
       txid: utxo.txid,
     })),
@@ -1283,24 +1314,12 @@ const buildSweepTransaction = async ({
     unfundedTxHex,
     destinationAddress,
     networks.verus,
-    availableUtxos,
+    fundingUtxos,
   );
 
-  if (!validation.valid) {
-    throw new Error(validation.message);
-  }
+  checkGiftFundingFees(validation, system.systemId, feeSats, 'spendable key claim');
 
-  const actualNativeFee = BigNumber(
-    validation.fees && validation.fees[system.systemId] != null
-      ? validation.fees[system.systemId]
-      : 0,
-  );
-
-  if (actualNativeFee.isGreaterThan(feeSats)) {
-    throw new Error('Fee exceeds maximum spendable key claim fee.');
-  }
-
-  const inputs = getUsedUtxos(fundRes.result.hex, availableUtxos);
+  const inputs = getUsedUtxos(fundRes.result.hex, fundingUtxos);
 
   return {
     type: 'sweep',
@@ -1309,11 +1328,7 @@ const buildSweepTransaction = async ({
     txHex: fundRes.result.hex,
     inputs,
     claimWif: system.claimWif,
-    outputs: outputs.map(output => ({
-      currencyId: output.currency,
-      satoshis: output.satoshis,
-      amount: satsToCoins(BigNumber(output.satoshis)).toString(),
-    })),
+    outputs: toOutputSummaries(outputs),
     validation,
   };
 };
@@ -1324,6 +1339,7 @@ const applyClaimedIdentityAddresses = ({
   privateAddress,
   removePrivateAddress,
 }) => {
+  assertGiftIdentitySupported(identity);
   identity.setPrimaryAddresses([destinationAddress]);
 
   if (privateAddress) {
@@ -1332,6 +1348,12 @@ const applyClaimedIdentityAddresses = ({
     identity.privateAddresses = [];
   }
 };
+
+// Replacing the primary key gives the wallet exclusive control only if the
+// supported identity controls its own recovery and revocation.
+const controlsClaimedIdentity = (identity, address) =>
+  identity.recoveryAuthority.toAddress() === address &&
+  identity.revocationAuthority.toAddress() === address;
 
 const buildCombinedIdentityAndSweepTransaction = async ({
   claimPlan,
@@ -1342,18 +1364,23 @@ const buildCombinedIdentityAndSweepTransaction = async ({
   removePrivateAddress,
   availableUtxos,
 }) => {
-  const fundingUtxos = uniqueUtxos(availableUtxos);
-  const {feeCoins, outputs} = getSweepOutputPlan({
-    system,
-    destinationAddress: identity.identityAddress,
-    availableUtxos: fundingUtxos,
-    includesIdentityUpdate: true,
-  });
-
   const updatableIdentity = await getUpdatableIdentity(
     system.systemId,
     identity.result,
   );
+
+  const selfControlled = controlsClaimedIdentity(
+    updatableIdentity.identity,
+    identity.identityAddress,
+  );
+
+  const fundingUtxos = uniqueUtxos(availableUtxos);
+  const {feeCoins, outputs} = getSweepOutputPlan({
+    system,
+    destinationAddress: selfControlled ? identity.identityAddress : destinationAddress,
+    availableUtxos: fundingUtxos,
+    includesIdentityUpdate: true,
+  });
 
   applyClaimedIdentityAddresses({
     identity: updatableIdentity.identity,
@@ -1363,7 +1390,7 @@ const buildCombinedIdentityAndSweepTransaction = async ({
   });
   const spentIdentityUtxos = getIdentityUtxosUsed(identity, fundingUtxos);
   const changeAddress =
-    spentIdentityUtxos.length > 0
+    selfControlled && spentIdentityUtxos.length > 0
       ? identity.identityAddress
       : destinationAddress;
   const updateTx = await createUpdateIdentityWithCurrencyTransferTx({
@@ -1482,6 +1509,7 @@ export const preflightSpendableKeyClaim = async ({
 }) => {
   const reviewContext = captureIdentityUpdateContext();
   const transactions = [];
+  const unclaimable = [];
   const unsupportedIdentities = [];
 
   for (const system of claimPlan.systems) {
@@ -1509,7 +1537,25 @@ export const preflightSpendableKeyClaim = async ({
       throw new Error(`No destination address found for ${system.coinObj.display_ticker || system.coinObj.id}.`);
     }
 
-    let availableUtxos = [...system.utxos];
+    // The address index can list outputs the claim key cannot sweep by itself,
+    // such as one that also names another controller. They stay on the key and
+    // are reported with the plan. One of them must not stop the claim of
+    // everything else.
+    let availableUtxos = system.utxos.filter(utxo =>
+      isSupportedFundingUtxo(system.systemId, utxo, system.claimAddress),
+    );
+    const leftOnKey = system.utxos.filter(utxo => !availableUtxos.includes(utxo));
+
+    for (const [currencyId, sats] of sumUtxoBalances(system.systemId, leftOnKey)) {
+      if (sats.isGreaterThan(0)) {
+        unclaimable.push({
+          systemId: system.systemId,
+          currencyId,
+          satoshis: sats.toString(),
+          amount: satsToCoins(sats).toString(),
+        });
+      }
+    }
 
     for (let i = 0; i < system.identities.length; i++) {
       const identity = system.identities[i];
@@ -1659,7 +1705,11 @@ export const preflightSpendableKeyClaim = async ({
   }
 
   if (transactions.length === 0) {
-    throw new Error('No claimable transparent funds or VerusIDs were found on this spendable key.');
+    throw new Error(
+      unclaimable.length
+        ? 'The funds on this spendable key are in outputs this wallet cannot claim with the key alone.'
+        : 'No claimable transparent funds or VerusIDs were found on this spendable key.',
+    );
   }
 
   assertIdentityUpdateContext(reviewContext);
@@ -1670,6 +1720,8 @@ export const preflightSpendableKeyClaim = async ({
     destinationBySystem,
     privateAddressBySystem,
     transactions,
+    // Funds left on the key because the claim key cannot spend them by itself.
+    unclaimable,
   };
 };
 
@@ -1744,25 +1796,19 @@ const prepareSpendableKeyClaimBroadcast = async (
     let identitySnapshots = [];
 
     if (transaction.type === 'identity') {
-      let activeHeight = await validateIdentityUpdateContext({...operationContext, systemId: transaction.systemId}, {
+      // One read group checks the live state and resolves the signing authorities.
+      const inspected = await inspectIdentityUpdateContext({...operationContext, systemId: transaction.systemId}, {
         hex: transaction.txHex, utxos: transaction.inputs, fundingApproval: transaction.fundingApproval,
-      });
-      verifyPendingIdentityFunding(transaction, {chainId: transaction.systemId, nextBlockHeight: activeHeight + 1});
-      identitySnapshots = await assertIdentityUpdateSigningAuthority({...operationContext, systemId: transaction.systemId}, {
-        hex: transaction.txHex, utxos: transaction.inputs, fundingApproval: transaction.fundingApproval,
-      }, transaction.keys);
-      // Authority inspection performs network reads. Refresh the active height
-      // and bind those authority snapshots immediately before signing.
-      activeHeight = await validateIdentityUpdateContext({...operationContext, systemId: transaction.systemId, identitySnapshots}, {
-        hex: transaction.txHex, utxos: transaction.inputs, fundingApproval: transaction.fundingApproval,
-      });
+      }, {keys: transaction.keys});
+      identitySnapshots = inspected.identitySnapshots;
+      verifyPendingIdentityFunding(transaction, inspected.lockContext);
       rawTx = signUpdateIdentityTx(
         transaction.systemId,
         transaction.txHex,
         transaction.inputs,
         transaction.keys,
         transaction.fundingApproval,
-        {chainId: transaction.systemId, nextBlockHeight: activeHeight + 1},
+        inspected.lockContext,
       );
     } else if (transaction.type === 'sweep') {
       rawTx = signSweepTransaction(transaction);
@@ -1862,6 +1908,44 @@ export const assertSpendableKeyBroadcastOwner = (
   return pendingBroadcast;
 };
 
+// A saved claim may have been signed by an older wallet. Before a retry,
+// apply the same fee and destination checks to the exact bytes being sent.
+const verifySavedClaim = async (receipt, destinationAddress) => {
+  const {systemId, rawTx} = receipt;
+
+  if (receipt.type === 'identity') {
+    const identity = extractIdOutputFromTx(rawTx);
+    assertGiftIdentitySupported(identity);
+
+    if (!receipt.includesSweep || controlsClaimedIdentity(identity, identity.getIdentityAddress())) return;
+
+    // The definition carries no funds. Every monetary output must pay the wallet.
+    const definition = IdentityScript.fromIdentity(identity).toBuffer();
+    const signed = Transaction.fromHex(rawTx, networks.verus);
+    for (const output of signed.outs) {
+      if (output.value === 0 && output.script.equals(definition)) continue;
+      identityOutputAmounts(output, systemId, destinationAddress);
+    }
+
+    return;
+  }
+
+  const used = getUsedUtxos(rawTx, receipt.inputs);
+  const verified = await getFundingPrevouts(systemId, used);
+  const signed = Transaction.fromHex(rawTx, networks.verus);
+
+  // With an empty payment template the validator checks every output as
+  // wallet change and calculates all fees from the verified previous outputs.
+  signed.ins = [];
+  signed.outs = [];
+  const validation = validateFundedCurrencyTransfer(
+    systemId, rawTx, signed.toHex(), destinationAddress, networks.verus, verified,
+  );
+  const hasReserves = hasPositiveNonNativeCurrencyValue(systemId, validation.in);
+  const {feeSats} = getSweepClaimFee(hasReserves);
+  checkGiftFundingFees(validation, systemId, feeSats, 'spendable key claim');
+};
+
 export const broadcastSpendableKeyClaim = async ({
   preflightPlan,
   pendingBroadcast = null,
@@ -1920,6 +2004,7 @@ export const broadcastSpendableKeyClaim = async ({
   );
 
   try {
+    const checkedClaims = new Set();
     const result = await broadcastPendingTransactions({
       pendingBroadcast: durableBroadcast,
       resumeSavedTransactions,
@@ -1929,6 +2014,16 @@ export const broadcastSpendableKeyClaim = async ({
       assertCurrent: () => assertIdentityUpdateContext(operationContext),
       beforeSend: async transaction => {
         assertIdentityUpdateContext(operationContext);
+
+        // Persistence calls this hook twice. A txid binds the same immutable
+        // inputs and outputs, so one verification per saved claim is enough.
+        if (pendingBroadcast && !checkedClaims.has(transaction.txid)) {
+          const wallet = currentOwnerWalletBinding[transaction.systemId];
+          await verifySavedClaim(transaction, wallet.destinationAddress);
+          checkedClaims.add(transaction.txid);
+          assertIdentityUpdateContext(operationContext);
+        }
+
         if (
           transaction.type === 'identity' &&
           !(resumeSavedTransactions && transaction.fundingApproval == null)

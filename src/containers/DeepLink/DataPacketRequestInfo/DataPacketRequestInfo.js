@@ -13,6 +13,7 @@ import {ensureGenericResponseSigner} from '../../../utils/deeplink/genericRespon
 import {createRequestSessionGuard} from '../../../utils/deeplink/requestSessionGuard';
 import {assertAuthenticationRequestsNotExpired} from '../../../utils/deeplink/validator/authenticationRequestValidator';
 import useDataRequestIdentity from '../components/RequestReview/useDataRequestIdentity';
+import {scopedRequestContext} from '../../../utils/deeplink/validator/appEncryptionAuthorization';
 import useDataReviewConsent from '../components/RequestReview/useDataReviewConsent';
 import DataRequestReview, {
   DataReviewNotice,
@@ -175,6 +176,10 @@ const DataPacketRequestInfoContent = props => {
         dataPacketDetail: request.getDetails(detailIndex).data,
         assertReviewCurrent: sessionGuard.assertCurrent,
         sessionScope: sessionGuard.sessionScope,
+        request,
+        context: request.hasAppOrDelegatorID() ? {...scopedRequestContext(request, {
+          identityID: identity.selectedIdentity.iAddress, systemID: identity.coinObj.system_id,
+        }), detailIndex} : undefined,
       });
       sessionGuard.assertCurrent();
       updatedResponse.details = [

@@ -4145,3 +4145,26 @@ Simulator smoke run on "Verus Asset After QA" (iOS 26.5, profile AfterQA,
 Testnet) passed for unlock, Home, coin detail, Receive, Send and Convert entry,
 all tabs, Settings screens and lock/unlock, with no error in Metro or on
 screen. Not run on Android.
+
+### GR-5.CONNECT — Connect app and Connected apps (2026-12-09)
+
+Max approved the Connect boards on 2026-12-09 (app-auth handoff, r4 to r8).
+The lead developer's AppAuthorizationRequestInfo and LinkedAppInstances stay as
+legacy files; their route names now open `AppConnectRequest` and
+`ConnectedApps`, which copy his logic and change only the presentation.
+
+- [x] Request review, fee review (SlideToConfirm), result sheets, storage,
+  gift, keys and two-payment states.
+- [x] Home cards for waiting, ready to notify (with Close request), review and
+  expired requests.
+- [x] Services tile always shows ("Connect your apps" or the app count).
+- [x] Connected apps list, empty state, one app, Disconnect and Remove access
+  confirmations.
+- [x] Later sign-in names the shared storage.
+- [ ] `connectedAppsService.unit.test.js` mocks the legacy module path that
+  `Service.js` routed; decide whether its mock moves to `ConnectedApps`.
+- [ ] Device QA: iOS and Android, light and dark, normal and iPhone SE.
+
+Evidence (branch `claude/app-auth-integration`): Jest import test of every new
+screen passes; `check:design`, `check:safe-areas --changed` and
+`check:search-fields` pass. Not run: bundle builds, simulator or device.

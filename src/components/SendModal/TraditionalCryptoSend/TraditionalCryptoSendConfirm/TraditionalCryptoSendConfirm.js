@@ -18,6 +18,8 @@ function TraditionalCryptoSendConfirm({ navigation, route, setLoading, setModalH
   const [params, setParams] = useState(route.params.txConfirmation);
   const [confirmationFields, setConfirmationFields] = useState([]);
   const [broadcastStatusUnknown, setBroadcastStatusUnknown] = useState(false);
+  // An earlier payment turned out to be sent, so this review is out of date.
+  const [reviewOutdated, setReviewOutdated] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [broadcastLoadingText, setBroadcastLoadingText] = useState(
     'Sending transaction...',
@@ -181,7 +183,7 @@ function TraditionalCryptoSendConfirm({ navigation, route, setLoading, setModalH
   }
 
   const submitData = async () => {
-    if (submissionInFlight.current || broadcastStatusUnknown) return;
+    if (submissionInFlight.current || broadcastStatusUnknown || reviewOutdated) return;
     submissionInFlight.current = true;
 
     const isElectrumChannel =
@@ -208,8 +210,13 @@ function TraditionalCryptoSendConfirm({ navigation, route, setLoading, setModalH
     try {
       const reconciliationOptions = isElectrumChannel
         ? {
-            onReconciliationStatus: ({ phase, delayMs }) => {
-              if (phase === 'waiting') {
+            onReconciliationStatus: ({ phase, delayMs, earlier }) => {
+              if (earlier) {
+                // Nothing new is built until an earlier payment is accounted for.
+                setBroadcastLoadingText(
+                  'Checking whether an earlier transaction from this address, whose broadcast status was unknown, was sent...',
+                );
+              } else if (phase === 'waiting') {
                 const delaySeconds = Math.ceil(delayMs / 1000);
                 setBroadcastLoadingText(
                   `The broadcast response is unclear. Waiting ${delaySeconds} seconds for network propagation before checking the exact signed transaction ID...`,
@@ -244,11 +251,15 @@ function TraditionalCryptoSendConfirm({ navigation, route, setLoading, setModalH
         Alert.alert(
           "Broadcast status unknown",
           `${e.message}${
-            e.localTxid
+            e.localTxid && !e.message.includes(e.localTxid)
               ? `\n\nLocal transaction ID: ${e.localTxid}`
               : ''
           }`,
         );
+      } else if (e.earlierBroadcastSent === true) {
+        // Balances have changed. The payment must be reviewed again from the form.
+        setReviewOutdated(true);
+        Alert.alert("Earlier transaction was sent", e.message);
       } else {
         Alert.alert("Error", e.message)
       }
@@ -336,10 +347,10 @@ function TraditionalCryptoSendConfirm({ navigation, route, setLoading, setModalH
           style={{ width: 148 }}
           labelStyle={{ color: Colors.secondaryColor }}
           onPress={submitData}
-          disabled={broadcastStatusUnknown}
+          disabled={broadcastStatusUnknown || reviewOutdated}
           mode="contained"
         >
-          {broadcastStatusUnknown ? 'Status unknown' : 'Send'}
+          {broadcastStatusUnknown ? 'Status unknown' : reviewOutdated ? 'Review again' : 'Send'}
         </Button>
       </View>
     </ScrollView>

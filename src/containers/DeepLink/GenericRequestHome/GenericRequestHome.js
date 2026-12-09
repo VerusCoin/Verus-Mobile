@@ -14,7 +14,7 @@ import {
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
 import LottieView from 'lottie-react-native';
-import { primitives } from "verusid-ts-client"
+import { primitives, requestsStorageIdentities } from "verusid-ts-client"
 import AnimatedActivityIndicatorBox from '../../../components/AnimatedActivityIndicatorBox';
 import AnimatedSuccessCheckmark from '../../../components/AnimatedSuccessCheckmark';
 import AppButton from '../../../components/AppButton';
@@ -480,6 +480,15 @@ const GenericRequestSession = props => {
    * @type {[Array<number>, (Array<number>) => {}]}
    */
   const [processedDetailIndices, setProcessedDetailIndices] = useState([]);
+  // A delegated (app-scoped) request, or a sign-in that returns storage
+  // identities, completes on the lead developer's GenericRequestComplete
+  // screen. It rechecks the grant and signer before every release, reuses a
+  // recorded delegated response, and offers manual copy when no destination
+  // exists. The redesigned inline delivery below has none of these checks.
+  const needsDelegatedCompletion = request != null && (
+    request.hasAppOrDelegatorID() || requestsStorageIdentities(request)
+  );
+  const delegatedCompletionStarted = useRef(false);
   const cancelRequest = useCallback(() => {
     if (!isActive()) return;
     active.current = false;
@@ -838,7 +847,7 @@ const GenericRequestSession = props => {
   };
 
   const completePaidInvoice = () => {
-    if (detailsProcessed + 1 < request.details.length) {
+    if (needsDelegatedCompletion || detailsProcessed + 1 < request.details.length) {
       return next(responseRef.current, [detailIndex]);
     }
     completeRequest();
@@ -964,6 +973,22 @@ const GenericRequestSession = props => {
         return;
       }
 
+      if (needsDelegatedCompletion) {
+        if (delegatedCompletionStarted.current) return;
+        delegatedCompletionStarted.current = true;
+        const currentResponse = responseRef.current;
+        props.navigation.navigate('GenericRequestComplete', {
+          requestBufferString: request.toBuffer().toString('hex'),
+          responseBufferString: currentResponse.details && currentResponse.details.length > 0
+            ? currentResponse.toBuffer().toString('hex')
+            : '',
+          ...(props.appEncryptionSessionKey == null ? {} : {
+            appEncryptionSessionKey: props.appEncryptionSessionKey,
+          }),
+        });
+        return;
+      }
+
       if (
         completionAction ===
         GENERIC_REQUEST_COMPLETION_ACTIONS.RUN_AUTO_DELIVERY
@@ -1028,7 +1053,7 @@ const GenericRequestSession = props => {
             : ''
         }
         detailIndex={detailIndex}
-        deliverIdentityUpdateResponse={deliverIdentityUpdateResponse}
+        deliverIdentityUpdateResponse={needsDelegatedCompletion ? undefined : deliverIdentityUpdateResponse}
         identityUpdateDeliveryInfo={getGenericRequestDeliveryInfo(request)}
         completeIdentityUpdateWithoutDelivery={completeRequest}
         next={next}
@@ -1044,7 +1069,7 @@ const GenericRequestSession = props => {
         response={response}
         request={request}
         detailIndex={detailIndex}
-        deliverPaidInvoiceResponse={deliverPaidInvoiceResponse}
+        deliverPaidInvoiceResponse={needsDelegatedCompletion ? undefined : deliverPaidInvoiceResponse}
         completePaidInvoice={completePaidInvoice}
         onHeaderVisibilityChange={setInvoiceHeaderVisible}
         onOpenInAnotherApp={valuInstalled ? () => setOpenInAnotherAppVisible(true) : undefined}

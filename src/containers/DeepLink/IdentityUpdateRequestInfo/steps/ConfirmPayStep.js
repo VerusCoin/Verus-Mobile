@@ -39,6 +39,7 @@ import {
   submitReviewedIdentityUpdate,
   IDENTITY_UPDATE_INPUTS_SPENT,
 } from '../../../../utils/identityUpdate/verifiedSubmission';
+import {assertIdentityFundingSource} from '../../../../utils/identityManagement/identityFunds';
 import { requestPrivKey } from '../../../../utils/auth/authBox';
 import { satsToCoins, truncateDecimal } from '../../../../utils/math';
 import { API_GET_BALANCES, API_SEND, GENERAL, WYRE_SERVICE, USD } from '../../../../utils/constants/intervalConstants';
@@ -55,7 +56,10 @@ import {
 } from 'verus-typescript-primitives';
 import { CREDENTIAL_ERROR_CODES, processEncryptedKeys } from '../../../../utils/crypto/encryptCredentials';
 import { confirmPayStepStyles as createConfirmPayStepStyles } from '../../../../styles';
-import {ensureGenericResponseSigner} from '../../../../utils/deeplink/genericResponse/ensureGenericResponseSigner';
+import {ensureGenericResponseSigner, getGenericResponseSigner} from '../../../../utils/deeplink/genericResponse/ensureGenericResponseSigner';
+import {assertAppEncryptionAuthorization, scopedRequestContext} from '../../../../utils/deeplink/validator/appEncryptionAuthorization';
+import {signedUpdateNeedsDelegatorGrant} from '../../../../utils/deeplink/handlers/identityUpdateNamespaces';
+import {assertNoDirectAuthorizationBucketUpdates} from '../../../../utils/appAuthorization/requestPolicy';
 import {showFundRawTransactionErrorAlert} from '../../../../utils/vrpc/fundRawTransactionError';
 import {isNetworkFailureError} from '../../../../utils/deeplink/genericRequestRejection';
 import {PROFILE_SECURITY_SETTINGS_LABEL} from '../../../../utils/settings/settingsLabels';
@@ -207,6 +211,8 @@ const getDeliveryErrorMessage = (error, deliveryInfo) => {
 
 const ConfirmPayStep = ({
   requestCard,
+  request,
+  cmmDataKeys,
   details,
   requestIsTestnet,
   subjectIdentity,
@@ -282,9 +288,9 @@ const ConfirmPayStep = ({
   // outpoint). Bind the displayed approval and every pending callback to the
   // inputs the user actually reviewed, including before effect cleanup runs.
   const reviewInputs = useMemo(() => ({
-    details, requestIsTestnet, subjectIdentity, subjectIdTxHex, hasEncryptedKeys,
+    request, details, requestIsTestnet, subjectIdentity, subjectIdTxHex, hasEncryptedKeys,
     systemId: coinObj.system_id,
-  }), [details, requestIsTestnet, subjectIdentity, subjectIdTxHex, hasEncryptedKeys, coinObj.system_id]);
+  }), [request, details, requestIsTestnet, subjectIdentity, subjectIdTxHex, hasEncryptedKeys, coinObj.system_id]);
   const currentReviewInputs = useRef(reviewInputs);
   currentReviewInputs.current = reviewInputs;
   const hasFee = fee != null && preparedUpdate?.reviewInputs === reviewInputs && !calculating;
@@ -501,6 +507,9 @@ const ConfirmPayStep = ({
       };
       const activeHeight = await validateIdentityUpdateContext(context);
       assertActive();
+      await assertNoDirectAuthorizationBucketUpdates(details, subjectIdentity, coinObj, {
+        ...context, assertActive, cmmDataKeys,
+      });
 
       // If request contains encrypted credential keys, encrypt them before
       // creating the tx so plaintext credentials are never sent to the server.
@@ -539,6 +548,8 @@ const ConfirmPayStep = ({
       const approval = requireIdentityFundingApproval(updateIdentityTx, {
         chainId: systemId, nextBlockHeight: reviewedHeight + 1,
       });
+      assertIdentityFundingSource(updateIdentityTx, systemId, address);
+
       if (sequence !== preparationSequence.current) return;
       getUpdateIdentityFeeSats(updateIdentityTx.deltas, requestedCurrency);
 
@@ -637,11 +648,31 @@ const ConfirmPayStep = ({
         baseResponse.fromBuffer(Buffer.from(responseBufferString, 'hex'), 0);
       }
 
-      ensureGenericResponseSigner({
-        response: baseResponse,
+      const selectedUser = request?.hasAppOrDelegatorID() && getGenericResponseSigner(baseResponse) || {
         systemID: coinObj.system_id,
         identityID: signerIdentityAddress,
+      };
+      ensureGenericResponseSigner({
+        response: baseResponse,
+        ...selectedUser,
       });
+
+      const authorization = request?.hasAppOrDelegatorID()
+        ? scopedRequestContext(request, selectedUser, preparedUpdate.context)
+        : null;
+      let signedReceipt;
+      const checkScope = async beforeSend => {
+        const requireDelegatorGrant = await signedUpdateNeedsDelegatorGrant(
+          request, detailIndex, details, authorization || preparedUpdate.context,
+        );
+        if (authorization && (requireDelegatorGrant || beforeSend)) {
+          await assertAppEncryptionAuthorization(request, selectedUser, {
+            ...authorization,
+            ...(requireDelegatorGrant ? {requireDelegatorGrant: true} : {}),
+            ...(beforeSend ? {executionStep: `identity-update:${detailIndex}`, executionReceipt: signedReceipt} : {}),
+          });
+        }
+      };
 
       const { wallet, coinObj: sourceCoinObj } = selectedSource;
       const [channelName, , systemId] = wallet.api_channels[API_SEND].split('.');
@@ -653,8 +684,11 @@ const ConfirmPayStep = ({
         ...preparedUpdate,
         getKeys: async () => {
           const spendingKey = await requestPrivKey(sourceCoinObj.id, channelName, preparedUpdate.context);
+          if (request) await checkScope(false);
           return preparedUpdate.built.utxos.map(() => [spendingKey]);
         },
+        persistSignedTransaction: authorization ? receipt => { signedReceipt = receipt; } : undefined,
+        beforeSend: request ? () => checkScope(true) : undefined,
       });
       resultTxid = result.txid;
       if (!mountedRef.current || preparedUpdate.context.signal?.aborted || currentReviewInputs.current !== preparedUpdate.reviewInputs) return;
@@ -698,7 +732,7 @@ const ConfirmPayStep = ({
     } finally {
       if (sending.current === preparedUpdate) sending.current = null;
     }
-  }, [selectedSource, preparedUpdate, hasFee, details, responseBufferString, coinObj, signerIdentityAddress, next, detailIndex, cancel, onBroadcastingChange, reviewInputs, identityUpdateDeliveryInfo, deliverPendingResponse]);
+  }, [selectedSource, preparedUpdate, hasFee, details, responseBufferString, coinObj, signerIdentityAddress, next, detailIndex, cancel, onBroadcastingChange, reviewInputs, identityUpdateDeliveryInfo, deliverPendingResponse, request]);
 
   // Back to the confirm step, as after the earlier error alert.
   const closeBroadcastError = useCallback(() => {

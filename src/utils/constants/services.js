@@ -7,6 +7,7 @@ export const GIFT_CARD_SERVICE_ID = 'gift_card_service'
 export const ADDRESS_BOOK_SERVICE_ID = 'address_book_service'
 // Not a connected service: the invoices this account paid, kept in its encrypted service data.
 export const PAID_INVOICES_SERVICE_ID = 'paid_invoices'
+export const CONNECTED_APPS_SERVICE_ID = 'connected_apps_service'
 
 export const CONNECTED_SERVICE_DISPLAY_INFO = {
   [WYRE_SERVICE_ID]: {
@@ -22,6 +23,12 @@ export const CONNECTED_SERVICE_DISPLAY_INFO = {
     title: "Preconvert Currency",
     description: "Participate in a PBaaS currency launch by sending your funds to the currency before it starts",
     decentralized: true
+  },
+  [CONNECTED_APPS_SERVICE_ID]: {
+    title: "Connected Apps",
+    description: "Manage app approvals and their shared storage identities",
+    decentralized: true,
+    experimental: true
   },
   [GIFT_CARD_SERVICE_ID]: {
     title: "Gift Cards",
@@ -39,7 +46,11 @@ export const CONNECTED_SERVICE_CHANNELS = {
   [WYRE_SERVICE_ID]: WYRE_SERVICE
 }
 
-export const CONNECTED_SERVICES = [VERUSID_SERVICE_ID, GIFT_CARD_SERVICE_ID, /*PBAAS_PRECONVERT_SERVICE_ID ,*/ WYRE_SERVICE_ID]
+export const CONNECTED_SERVICES = [VERUSID_SERVICE_ID, CONNECTED_APPS_SERVICE_ID, GIFT_CARD_SERVICE_ID, /*PBAAS_PRECONVERT_SERVICE_ID ,*/ WYRE_SERVICE_ID]
+
+// Shown when linking is refused because the identity is shared app storage.
+export const STORAGE_IDENTITY_NOT_LINKABLE =
+  'This VerusID is managed in Connected Apps as shared app storage, so it cannot be linked here. To use it as a wallet identity, open it in Connected Apps and choose Add to wallet. If an app can still sign for it, remove app access there first.'
 
 // Wyre specific constants
 export const WYRE_INDIVIDUAL_NAME = 'individualLegalName'

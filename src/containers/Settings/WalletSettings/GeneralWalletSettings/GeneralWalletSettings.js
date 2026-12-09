@@ -238,7 +238,7 @@ const GeneralWalletSettings = () => {
           />
           <SettingsSwitchRow
             busy={isSaving('enableExperimentalGenericRequests')}
-            description="Allow deeplinks that include experimental features (identity update, app encryption, credentials, data packets, etc.)"
+            description="Allow experimental deeplinks for app authorization, identity updates, app encryption, credentials, and data packets."
             descriptionNumberOfLines={100}
             icon="link-variant"
             last

@@ -220,6 +220,8 @@ const IdentityUpdateRequestInfoContent = props => {
     signerSystemID,
     signerSystemName,
     signerIdentityID,
+    appOrDelegatorID,
+    appOrDelegatorFqn,
     coinObj,
     chainInfo,
     subjectIdentity,
@@ -286,7 +288,7 @@ const IdentityUpdateRequestInfoContent = props => {
   const chainId =
     signerSystemName ||
     (signerSystemID ? getSystemNameFromSystemId(signerSystemID) : null);
-  const canOpenSignerModal = Boolean(chainId && signerIdentityID);
+  const canOpenSignerModal = Boolean(signerSystemID && signerIdentityID);
 
   const request = useMemo(() => {
     if (!requestBufferString) return null;
@@ -663,14 +665,14 @@ const IdentityUpdateRequestInfoContent = props => {
       throw new Error('Signer identity is not available');
     }
 
-    return getVerusId(chainId, signerIdentityID);
-  }, [canOpenSignerModal, chainId, signerIdentityID]);
+    return getVerusId(signerSystemID, signerIdentityID);
+  }, [canOpenSignerModal, signerSystemID, signerIdentityID]);
 
   const loadSignerFriendlyNames = useCallback(
     async identityObj => {
       try {
         return getFriendlyNameMap(
-          CoinDirectory.getBasicCoinObj(chainId).system_id,
+          CoinDirectory.getBasicCoinObj(signerSystemID).system_id,
           identityObj,
         );
       } catch (e) {
@@ -680,7 +682,7 @@ const IdentityUpdateRequestInfoContent = props => {
         };
       }
     },
-    [chainId],
+    [signerSystemID],
   );
 
   const openVerusIdDetailsModal = (chain, iAddress) => {
@@ -1063,7 +1065,8 @@ const IdentityUpdateRequestInfoContent = props => {
     action: 'wants to update',
     requester: {request: props.request, signerFqn, signerIdentityID,
       signerSystemID: coinObj.system_id, signerSystemName: chainId, sigtime,
-      loadVerusId: loadSignerVerusId, loadFriendlyNames: loadSignerFriendlyNames},
+      loadVerusId: loadSignerVerusId, loadFriendlyNames: loadSignerFriendlyNames,
+      appOrDelegatorID, appOrDelegatorFqn},
     sections: [{title: 'Request', rows: requesterMetadataRows}],
     responderName: fullyqualifiedname,
     responderWord: '',
@@ -1182,6 +1185,8 @@ const IdentityUpdateRequestInfoContent = props => {
       {currentStepId === STEP_CONFIRM_PAY && (
         <ConfirmPayStep
           requestCard={compactRequestCard}
+          request={request}
+          cmmDataKeys={cmmDataKeys}
           identityStateChange={identityStateChange}
           chainHeight={chainInfo?.blocks}
           details={details}

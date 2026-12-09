@@ -22,6 +22,7 @@ import {
   SEND_MODAL_TO_ADDRESS_FIELD,
   SEND_MODAL_FORM_STEP_RESULT,
   SEND_MODAL_PRICE_ESTIMATE,
+  SEND_MODAL_BEFORE_SEND,
 } from '../../../../utils/constants/sendModal';
 import {
   coinsToSats,
@@ -32,7 +33,6 @@ import Colors from '../../../../globals/colors';
 import Styles from '../../../../styles';
 import BigNumber from 'bignumber.js';
 import {TransferDestination} from 'verus-typescript-primitives';
-import {sendCurrencyTransfer} from '../../../../utils/api/channels/vrpc/callCreators';
 import {CoinDirectory} from '../../../../utils/CoinData/CoinDirectory';
 import { sendConvertOrCrossChain } from '../../../../utils/api/routers/sendConvertOrCrossChain';
 import { useObjectSelector } from '../../../../hooks/useObjectSelector';
@@ -436,7 +436,7 @@ function ConvertOrCrossChainSendConfirm({
         sendModal.coinObj,
         activeAccount,
         sendModal.subWallet.api_channels[API_SEND],
-        params
+        {...params, beforeSend: sendModal.data[SEND_MODAL_BEFORE_SEND]},
       );
 
       if (res.err) {

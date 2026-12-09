@@ -12,9 +12,9 @@ trustLockfile: false
 
 overrides:
   "@bitgo/utxo-lib": "github:VerusCoin/BitGoJS#1603126ee9b19d922b76050ed5965b7bc9bd0fa7"
-  "verus-typescript-primitives": "github:VerusCoin/verus-typescript-primitives#d5e3068021cfa83e3aae489403f4d63aad0c1a6c"
+  "verus-typescript-primitives": "github:VerusCoin/verus-typescript-primitives#4e086099d9f0ee91e198c890a06b6caff046052e"
   "verusd-rpc-ts-client": "github:VerusCoin/verusd-rpc-ts-client#f3dcd552d6940422e875f8f657ee3d8e2097b37b"
-  "verusid-ts-client": "github:VerusCoin/verusid-ts-client#5d81403323c8aa9d091f895100c4b9998a295e8f"
+  "verusid-ts-client": "github:VerusCoin/verusid-ts-client#e90be5cdabbe6a5917f0920d7c5d677161dad961"
   "verus-typescript-primitives>bn.js": "5.2.3"
   "verusid-ts-client>bn.js": "5.2.3"
   word-wrap: "1.2.4"

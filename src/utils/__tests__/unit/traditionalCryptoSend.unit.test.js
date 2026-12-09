@@ -1,7 +1,7 @@
 import BigNumber from 'bignumber.js';
 import store from '../../../store';
 import {send} from '../../api/routers/send';
-import {traditionalCryptoSend} from '../../../actions/actions/send/dispatchers/traditionalCryptoSend';
+import {TraditionalCryptoSendFee, traditionalCryptoSend} from '../../../actions/actions/send/dispatchers/traditionalCryptoSend';
 
 jest.mock('../../api/routers/send', () => ({
   send: jest.fn(),
@@ -85,6 +85,7 @@ describe('traditional crypto send errors', () => {
         toAddress: 'confirmed-destination',
         txid: 'd'.repeat(64),
         value: '0.0008',
+        utxoCrossChecked: false,
       },
     });
 
@@ -94,7 +95,7 @@ describe('traditional crypto send errors', () => {
       'destination',
       BigNumber('0.0009'),
       'new memo',
-      null,
+      new TraditionalCryptoSendFee(2, true),
       false,
       {reconciliationOptions},
     );
@@ -106,19 +107,26 @@ describe('traditional crypto send errors', () => {
     );
     expect(result).toMatchObject({
       toAddress: 'confirmed-destination',
+      fees: [{amount: '0.0001', isPerByte: false, currency: 'LTC'}],
       finalTxAmount: '0.0008',
+      utxoCrossChecked: false,
       memo: null,
     });
   });
 
-  it('passes disabled UTXO verification from wallet settings', async () => {
+  it.each([
+    [0, {verifyMerkle: false, verifyTxid: false}],
+    [1, {verifyMerkle: false, verifyTxid: true}],
+    [2, {verifyMerkle: true, verifyTxid: true}],
+    [undefined, {verifyMerkle: true, verifyTxid: true}],
+  ])('maps stored verification level %p to its send checks', async (verificationLvl, expected) => {
     store.getState.mockReturnValue({
       authentication: {
         activeAccount: {id: 'profile'},
       },
       settings: {
-        coinSettings: {
-          LTC: {verificationLvl: 0},
+        coinSettings: verificationLvl === undefined ? {} : {
+          LTC: {verificationLvl},
         },
       },
     });
@@ -143,11 +151,6 @@ describe('traditional crypto send errors', () => {
       null,
     );
 
-    expect(send.mock.calls[0][5]).toEqual(
-      expect.objectContaining({
-        verifyMerkle: false,
-        verifyTxid: false,
-      }),
-    );
+    expect(send.mock.calls[0][5]).toEqual(expect.objectContaining(expected));
   });
 });

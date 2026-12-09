@@ -1,5 +1,10 @@
 import BigNumber from 'bignumber.js';
-import {captureIdentityUpdateContext, assertIdentityUpdateContext, validateIdentityUpdateContext, assertIdentityUpdateSigningAuthority} from '../identityUpdate/verifiedSubmission';
+import {
+  assertIdentityFundingSource,
+  identityOutputAmounts,
+  isEmptyIdentityMetadata,
+} from '../identityManagement/identityFunds';
+import {captureIdentityUpdateContext, assertIdentityUpdateContext, validateIdentityUpdateContext, inspectIdentityUpdateContext} from '../identityUpdate/verifiedSubmission';
 import {Buffer} from 'buffer';
 import {entropyToMnemonic} from 'bip39';
 import {v4 as uuidv4} from 'uuid';
@@ -22,7 +27,6 @@ import {
   SPENDABLE_KEY_CLAIM_FEE_SATS,
   SPENDABLE_KEY_CLAIM_IDENTITY_SWEEP_FEE_COINS,
   SPENDABLE_KEY_CLAIM_IDENTITY_SWEEP_FEE_SATS,
-  SPENDABLE_KEY_CLAIM_NON_NATIVE_FEE_COINS,
   SPENDABLE_KEY_CLAIM_NON_NATIVE_FEE_SATS,
   deriveSpendableKeyAddresses,
   discoverSpendableKeyAddressClaims,
@@ -38,13 +42,18 @@ import {
   getAddressMempool,
   getAddressUtxos,
   getInfo,
+  getFundingPrevouts,
   getSpendableUtxos,
+  getUsedUtxos,
+  getSignedFundingUtxos,
+  isSupportedFundingUtxo,
   getTransaction,
 } from '../api/channels/vrpc/callCreators';
 import {getIdentity} from '../api/channels/verusid/callCreators';
 import {
   createUpdateIdentityTxWithUtxos,
   createUpdateIdentityWithCurrencyTransferTx,
+  extractIdOutputFromTx,
   getUpdatableIdentity,
   signUpdateIdentityTx,
 } from '../api/channels/verusid/requests/updateIdentity';
@@ -58,6 +67,8 @@ import {
   verifyPendingIdentityFundingAtActiveHeight,
 } from '../spendableKey/durableBroadcast';
 import {
+  assertGiftIdentitySupported,
+  checkGiftFundingFees,
   getCurrencyDisplay,
   getIdentityFromResult,
   getIdentityPrimaryAddresses,
@@ -184,23 +195,6 @@ const getIdentityFeeUtxos = (
     requiredFeeSats,
     utxo => getUtxoNativeSatoshis(systemId, utxo),
   );
-};
-
-const getUsedUtxos = (txHex, candidates) => {
-  const tx = Transaction.fromHex(txHex, networks.verus);
-
-  return tx.ins.map(input => {
-    const txid = Buffer.from(input.hash).reverse().toString('hex');
-    const found = (candidates || []).find(
-      utxo => utxo.txid === txid && utxo.outputIndex === input.index,
-    );
-
-    if (!found) {
-      throw new Error(`Cannot find transaction input ${txid}:${input.index}`);
-    }
-
-    return found;
-  });
 };
 
 const getTransferDestinationKey = address => {
@@ -1818,39 +1812,46 @@ const addTopupsToGroups = (groups, topups, activeCoinsForUser, activeAccount) =>
   });
 };
 
+const UNSUPPORTED_FUNDING_OUTPUTS_HINT =
+  'Some funds at this address are in outputs that a gift card cannot be funded from. Send your balance to your own address in an ordinary transaction first, then try again.';
+
+// Gift funding signs only simple outputs that the source address controls by
+// itself. The address index also lists others there, such as a staking output
+// or one that names a second controller. They are never offered as inputs, so
+// one of them cannot stop the funding. An ordinary send can still spend them.
+const selectFundingUtxos = (systemId, sourceAddress, utxos, excludedUtxos) => {
+  const supported = utxos.filter(utxo =>
+    isSupportedFundingUtxo(systemId, utxo, sourceAddress),
+  );
+
+  return {
+    utxos: excludeUtxos(supported, excludedUtxos),
+    hasUnsupported: supported.length < utxos.length,
+  };
+};
+
+// The outputs left out above can be the reason funds fall short. Say how to
+// make them usable.
+const withUnsupportedFundingHint = (message, hasUnsupported) =>
+  hasUnsupported ? `${message} ${UNSUPPORTED_FUNDING_OUTPUTS_HINT}` : message;
+
 const getFundingUtxos = async (
   systemId,
   sourceAddress,
   outputs,
   excludedUtxos = [],
 ) => {
-  const currencies = new Set([systemId]);
+  const currencies = [systemId, ...(outputs || []).map(output => output.currency)];
+  const utxos = await getSpendableUtxos(systemId, currencies, [sourceAddress]);
 
-  for (const output of outputs || []) {
-    currencies.add(output.currency);
-  }
-
-  const utxos = [];
-
-  for (const currencyId of currencies) {
-    utxos.push(
-      ...(await getSpendableUtxos(systemId, currencyId, [sourceAddress])),
-    );
-  }
-
-  return excludeUtxos(utxos, excludedUtxos);
+  return selectFundingUtxos(systemId, sourceAddress, utxos, excludedUtxos);
 };
 
-const getParentFeeCoins = outputs => {
-  const hasNonNative = (outputs || []).some(output => output.currency !== output.systemId);
-
-  return hasNonNative
-    ? SPENDABLE_KEY_CLAIM_NON_NATIVE_FEE_COINS
-    : SPENDABLE_KEY_CLAIM_FEE_COINS;
-};
-
-const getParentFeeSats = outputs => {
-  const hasNonNative = (outputs || []).some(output => output.currency !== output.systemId);
+// Fresh outputs use currency. Saved receipts keep the same ID as currencyId.
+const getParentFeeSats = (systemId, outputs) => {
+  const hasNonNative = (outputs || []).some(output =>
+    (output.currency || output.currencyId) !== systemId,
+  );
 
   return hasNonNative
     ? SPENDABLE_KEY_CLAIM_NON_NATIVE_FEE_SATS
@@ -1867,6 +1868,8 @@ const makeOutputSummaries = outputs => {
 };
 
 const validateGiftCardCurrencyFunding = (validation, outputs, systemId) => {
+  checkGiftFundingFees(validation, systemId, getParentFeeSats(systemId, outputs), 'gift card funding');
+
   const expectedSent = (outputs || []).reduce((totals, output) => {
     totals.set(
       output.currency,
@@ -1886,17 +1889,6 @@ const validateGiftCardCurrencyFunding = (validation, outputs, systemId) => {
     if (!actual.isEqualTo(expected)) {
       throw new Error(
         `Gift card funding amount changed for ${currencyId}.`,
-      );
-    }
-  }
-
-  for (const currencyId of Object.keys(validation.fees || {})) {
-    if (
-      currencyId !== systemId &&
-      BigNumber(validation.fees[currencyId]).isGreaterThan(0)
-    ) {
-      throw new Error(
-        `Unexpected non-native gift card funding fee in ${currencyId}.`,
       );
     }
   }
@@ -1924,7 +1916,7 @@ const buildCurrencyFundingTransaction = async ({
     toCurrencyTransferOutputs(outputs, getTransferDestinationKey),
     Number(BigNumber(infoRes.result.longestchain).plus(100).toString()),
   );
-  const fundingUtxos = await getFundingUtxos(
+  const {utxos: fundingUtxos, hasUnsupported} = await getFundingUtxos(
     group.systemId,
     sourceAddress,
     outputs,
@@ -1937,39 +1929,39 @@ const buildCurrencyFundingTransaction = async ({
       txid: utxo.txid,
     })),
     sourceAddress,
-    getParentFeeCoins(outputs),
+    satsToCoins(getParentFeeSats(group.systemId, outputs)).toNumber(),
   );
 
-  if (fundRes.error) throw new Error(fundRes.error.message);
+  if (fundRes.error) {
+    throw new Error(
+      withUnsupportedFundingHint(
+        fundRes.error.message,
+        hasUnsupported && /insufficient funds/i.test(fundRes.error.message),
+      ),
+    );
+  }
 
+  const inputs = getSignedFundingUtxos(
+    group.systemId,
+    getUsedUtxos(fundRes.result.hex, fundingUtxos),
+    sourceAddress,
+  );
   const validation = validateFundedCurrencyTransfer(
     group.systemId,
     fundRes.result.hex,
     unfundedTxHex,
     sourceAddress,
     networks.verus,
-    fundingUtxos,
+    inputs,
   );
-
-  if (!validation.valid) throw new Error(validation.message);
 
   validateGiftCardCurrencyFunding(validation, outputs, group.systemId);
-
-  const actualNativeFee = BigNumber(
-    validation.fees && validation.fees[group.systemId] != null
-      ? validation.fees[group.systemId]
-      : 0,
-  );
-
-  if (actualNativeFee.isGreaterThan(getParentFeeSats(outputs))) {
-    throw new Error('Fee exceeds maximum gift card funding fee.');
-  }
 
   return {
     type: 'currency',
     systemId: group.systemId,
     txHex: fundRes.result.hex,
-    inputs: getUsedUtxos(fundRes.result.hex, fundingUtxos),
+    inputs,
     signingCoinId: sourceCoin.id,
     sourceAddress,
     outputs: makeOutputSummaries(outputs),
@@ -1986,6 +1978,8 @@ const getIdentityUpdate = async (systemId, identityAddress) => {
     systemId,
     identityRes.result,
   );
+
+  assertGiftIdentitySupported(updatableIdentity.identity);
 
   return {
     identityResult: identityRes.result,
@@ -2008,14 +2002,16 @@ const getIdentityFundingInputPlan = async ({
   excludedUtxos = [],
 }) => {
   const usesCurrencyTransfer = outputs.length > 0;
-  const sourceUtxos = usesCurrencyTransfer
+  const {utxos: sourceUtxos, hasUnsupported} = usesCurrencyTransfer
     ? await getFundingUtxos(
         group.systemId,
         sourceAddress,
         outputs,
         excludedUtxos,
       )
-    : excludeUtxos(
+    : selectFundingUtxos(
+        group.systemId,
+        sourceAddress,
         await getSpendableUtxos(
           group.systemId,
           group.systemId,
@@ -2047,7 +2043,10 @@ const getIdentityFundingInputPlan = async ({
 
   if (usesCurrencyTransfer) {
     throw new Error(
-      `Wallet does not contain enough native funds for the gift card outputs and transaction fee on ${group.systemId}.`,
+      withUnsupportedFundingHint(
+        `Wallet does not contain enough native funds for the gift card outputs and transaction fee on ${group.systemId}.`,
+        hasUnsupported,
+      ),
     );
   }
 
@@ -2061,7 +2060,10 @@ const getIdentityFundingInputPlan = async ({
 
   if (identityFeeUtxos == null) {
     throw new Error(
-      `Wallet cannot fund the transaction fee, and the VerusID does not contain enough native funds to pay it while retaining the gift card claim fee on ${group.systemId}.`,
+      withUnsupportedFundingHint(
+        `Wallet cannot fund the transaction fee, and the VerusID does not contain enough native funds to pay it while retaining the gift card claim fee on ${group.systemId}.`,
+        hasUnsupported,
+      ),
     );
   }
 
@@ -2124,6 +2126,7 @@ const buildIdentityFundingTransaction = async ({
         isTestnet: requestIsTestnet,
       });
   await verifyPendingIdentityFundingAtActiveHeight({type: 'identity', systemId: group.systemId, txHex: updateTx.hex, inputs: updateTx.utxos, fundingApproval: updateTx.fundingApproval});
+  assertIdentityFundingSource(updateTx, group.systemId, inputPlan.changeAddress);
   const actualFeeSats = BigNumber(updateTx.fundingApproval.nativeFee);
 
   return {
@@ -2318,27 +2321,20 @@ const prepareGiftCardFundingBroadcast = async (preflightPlan, context) => {
       assertIdentityUpdateContext(context);
       const spendingKey = await requestPrivKey(transaction.signingCoinId, VRPC);
       assertIdentityUpdateContext(context);
-      let activeHeight = await validateIdentityUpdateContext({...context, systemId: transaction.systemId}, {
-        hex: transaction.txHex, utxos: transaction.inputs, fundingApproval: transaction.fundingApproval,
-      });
-      verifyPendingIdentityFunding(transaction, {chainId: transaction.systemId, nextBlockHeight: activeHeight + 1});
       const keys = transaction.inputs.map(() => [spendingKey]);
-      identitySnapshots = await assertIdentityUpdateSigningAuthority({...context, systemId: transaction.systemId}, {
+      // One read group checks the live state and resolves the signing authorities.
+      const inspected = await inspectIdentityUpdateContext({...context, systemId: transaction.systemId}, {
         hex: transaction.txHex, utxos: transaction.inputs, fundingApproval: transaction.fundingApproval,
-      }, keys);
-
-      // Authority inspection performs network reads. Refresh the active height
-      // and bind those authority snapshots immediately before signing.
-      activeHeight = await validateIdentityUpdateContext({...context, systemId: transaction.systemId, identitySnapshots}, {
-        hex: transaction.txHex, utxos: transaction.inputs, fundingApproval: transaction.fundingApproval,
-      });
+      }, {keys});
+      identitySnapshots = inspected.identitySnapshots;
+      verifyPendingIdentityFunding(transaction, inspected.lockContext);
       rawTx = signUpdateIdentityTx(
         transaction.systemId,
         transaction.txHex,
         transaction.inputs,
         keys,
         transaction.fundingApproval,
-        {chainId: transaction.systemId, nextBlockHeight: activeHeight + 1},
+        inspected.lockContext,
       );
     } else if (transaction.type === 'currency') {
       rawTx = await signCurrencyFundingTransaction(transaction);
@@ -2346,9 +2342,12 @@ const prepareGiftCardFundingBroadcast = async (preflightPlan, context) => {
       throw new Error(`Unsupported gift-card transaction type: ${transaction.type}`);
     }
 
-    transactions.push(
-      createPendingBroadcastTransaction({transaction: {...transaction, identitySnapshots}, rawTx}),
-    );
+    transactions.push({
+      ...createPendingBroadcastTransaction({transaction: {...transaction, identitySnapshots}, rawTx}),
+      fundingAddress: transaction.usesIdentityFeeFunds
+        ? transaction.identity.identityAddress
+        : transaction.sourceAddress,
+    });
   }
 
   return createPendingBroadcast({
@@ -2359,7 +2358,64 @@ const prepareGiftCardFundingBroadcast = async (preflightPlan, context) => {
   });
 };
 
+// A previously signed card can predate payer checks. Verify its immutable inputs
+// only if reconciliation determines that the saved bytes still need to be sent.
+const verifySavedFundingSource = async (receipt, activeCoinsForUser, activeAccount) => {
+  const {fundingApproval, systemId} = receipt;
+  if (receipt.type === 'identity') {
+    // Older versions could prepare cards that the recipient cannot control.
+    assertGiftIdentitySupported(extractIdOutputFromTx(receipt.rawTx));
+  }
+
+  if (fundingApproval) {
+    // The durable broadcaster checks these input scripts against the SDK receipt.
+    assertIdentityFundingSource(
+      {fundingApproval, utxos: receipt.inputs},
+      systemId,
+      fundingApproval.changeAddress,
+    );
+    return;
+  }
+
+  let payer = receipt.fundingAddress;
+  if (!payer && receipt.usesIdentityFeeFunds) payer = receipt.identity?.identityAddress;
+  if (!payer) {
+    // Released cards selected their VRPC wallet from the first currency funded.
+    const currency = receipt.outputs?.[0]?.currencyId || systemId;
+    const coin = getSourceCoinForCurrency(systemId, currency, activeCoinsForUser, activeAccount);
+    if (!coin) throw new Error('Open the original funding wallet to retry this gift card.');
+    payer = getSourceAddress(coin, activeAccount);
+  }
+
+  const used = getUsedUtxos(receipt.rawTx, receipt.inputs);
+  const inputs = await getFundingPrevouts(systemId, used);
+  const signed = Transaction.fromHex(receipt.rawTx, networks.verus);
+  signed.ins = signed.ins.filter((_, index) => {
+    const input = inputs[index];
+    const output = {value: input.satoshis, script: Buffer.from(input.script, 'hex')};
+    if (receipt.type === 'identity' && isEmptyIdentityMetadata(output)) return false;
+
+    identityOutputAmounts(output, systemId, payer);
+    return true;
+  });
+
+  // The released receipt retains the exact signed outputs. Count those outputs
+  // against the authenticated monetary inputs, omitting only zero-value metadata.
+  const fundedHex = signed.toHex();
+  signed.ins = [];
+  const validation = validateFundedCurrencyTransfer(
+    systemId, fundedHex, signed.toHex(), payer, networks.verus, inputs,
+  );
+  const maximum = receipt.type === 'identity' && receipt.outputs?.length
+    ? SPENDABLE_KEY_CLAIM_IDENTITY_SWEEP_FEE_SATS
+    : getParentFeeSats(systemId, receipt.outputs);
+
+  checkGiftFundingFees(validation, systemId, maximum, 'gift card funding');
+};
+
 export const broadcastGiftCardFunding = async ({
+  activeAccount,
+  activeCoinsForUser,
   preflightPlan = null,
   pendingBroadcast = null,
   loadPendingBroadcast,
@@ -2415,6 +2471,8 @@ export const broadcastGiftCardFunding = async ({
     throw new Error('This saved funding operation belongs to different wallet addresses.');
   }
 
+  const verifiedSources = new Set();
+
   try {
     const result = await broadcastPendingTransactions({
       pendingBroadcast: durableBroadcast,
@@ -2425,6 +2483,12 @@ export const broadcastGiftCardFunding = async ({
       assertCurrent: () => assertIdentityUpdateContext(operationContext),
       beforeSend: async transaction => {
         assertIdentityUpdateContext(operationContext);
+        if (pendingBroadcast && !verifiedSources.has(transaction.txid)) {
+          await verifySavedFundingSource(transaction, activeCoinsForUser, activeAccount);
+          assertIdentityUpdateContext(operationContext);
+          verifiedSources.add(transaction.txid);
+        }
+
         if (
           transaction.type === 'identity' &&
           !(resumeSavedTransactions && transaction.fundingApproval == null)

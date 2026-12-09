@@ -58,12 +58,11 @@ export const NO_VERIFICATION_DESC = 'No Verification (Not recommended):\n\nOn th
     'cross-verified across different electrum servers, and your existing transactions will not be ' +
     'hashed to check against their transaction ID. This is only suggested for huge wallets that ' +
     'otherwise would not be able to send.';
-export const MID_VERIFICATION_DESC = 'Incomplete Verification (Not recommended):\n\nOn this setting, your funds will not be cross verified across multiple ' +
-    'servers, but you may experience quicker transaction send times. This is not recommended unless ' +
-    'necessary for usability.';
-export const MAX_VERIFICATION_DESC = 'Complete Verification (Highly recommended):\n\nOn this setting, before sending a transaction, your funds will be ' +
-    'cross verified across at least two different electrum servers, and the transaction IDs of your existing ' +
-    'transactions will be double-checked through local transaction hashing.';
+export const MID_VERIFICATION_DESC = 'Single-Server Verification:\n\nOn this setting, the wallet checks each input against its hashed previous transaction before sending. ' +
+    'Your funds will not be cross-verified across different electrum servers.';
+export const MAX_VERIFICATION_DESC = 'Complete Verification (Recommended):\n\nOn this setting, the wallet checks each input against its hashed previous transaction and also checks a ' +
+    'Merkle proof of inclusion against a block header from a second electrum server before sending. If no second server can be ' +
+    'reached, the send continues with single-server verification.';
 export const VERIFICATION_LOCKED = 'The verification level settings for this coin have been locked and cannot be changed.';
 export const DEFAULT_PRIVATE_ADDRS = 1
 

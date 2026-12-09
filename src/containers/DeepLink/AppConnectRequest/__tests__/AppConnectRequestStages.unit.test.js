@@ -1,0 +1,160 @@
+// The Connect request shows the view of each stage of the lead developer's
+// workflow: review, fees, waiting, confirmed and delivered. Only his engine
+// (workflow, jobs, gift, plan, selections and the identity inventory) and the
+// native shells are mocked.
+let mockState;
+let mockReview;
+const mockApprove = jest.fn();
+const mockDeliver = jest.fn();
+const mockCancel = jest.fn();
+
+jest.mock('react-redux', () =>
+  require('../../../../tests/helpers/mockReactRedux')({useSelector: selector => selector(mockState)}));
+jest.mock('../../../../store', () => ({getState: () => mockState, subscribe: () => () => {}, dispatch: jest.fn()}));
+jest.mock('@react-navigation/native', () => ({
+  CommonActions: {reset: value => ({type: 'RESET', value})},
+  useIsFocused: () => true,
+  useNavigation: () => ({isFocused: () => true, addListener: () => jest.fn(), getParent: () => undefined}),
+}));
+jest.mock('react-native-reanimated', () => require('react-native-reanimated/mock'));
+jest.mock('react-native-vector-icons/MaterialCommunityIcons', () => 'Icon');
+jest.mock('lottie-react-native', () => 'LottieView');
+jest.mock('../../../../components/BottomSheetModal', () => ({visible, children}) => (visible ? children : null));
+jest.mock('../../../../components/AnimatedSuccessCheckmark', () => 'AnimatedSuccessCheckmark');
+jest.mock('../../../../utils/deeplink/appEncryptionSession', () => ({getAppEncryptionSessionKey: () => 'session'}));
+jest.mock('../../../../utils/deeplink/experimentalDeeplinks', () => ({
+  isExperimentalGenericRequestsEnabled: () => true,
+  EXPERIMENTAL_DEEPLINK_DISABLED_MESSAGE: 'Experimental requests are off.',
+}));
+jest.mock('../../../../utils/CoinData/CoinDirectory', () => ({
+  CoinDirectory: {getBasicCoinObj: () => ({id: 'VRSCTEST', display_ticker: 'VRSCTEST'}), findCoinObj: () => undefined},
+}));
+
+// His engine boundary.
+jest.mock('../../../../utils/appAuthorization/jobs', () => ({
+  AUTHORIZATION_STATUS: jest.requireActual('../../../../utils/appAuthorization/constants').AUTHORIZATION_STATUS,
+  captureAuthorizationContext: context => ({...context}),
+  assertAuthorizationContext: context => context?.assertActive?.(),
+  refreshAuthorizationJobs: jest.fn(async () => new Map()),
+}));
+jest.mock('../../../../utils/appAuthorization/workflow', () => ({
+  loadAuthorizationReview: jest.fn(async () => mockReview),
+  approveAuthorization: (...args) => mockApprove(...args),
+  deliverAuthorizationResponse: (...args) => mockDeliver(...args),
+  cancelAuthorization: (...args) => mockCancel(...args),
+}));
+jest.mock('../../../../utils/appAuthorization/gift', () => ({loadAuthorizationGift: jest.fn(async () => ({identities: [], currencies: []}))}));
+jest.mock('../../../../utils/appAuthorization/reviewSelections', () => ({
+  getAuthorizationSelectionDefaults: () => ({user: null, revocationIDs: [], recoveryIDs: []}),
+}));
+jest.mock('../../../../utils/appAuthorization/plan', () => ({
+  assertStorageIdentityEmpty: jest.fn(async () => {}),
+  loadAuthorizationIdentitySelection: jest.fn(async () => ({
+    bindings: [], unavailable: new Set(), recoveryID: 'iUser', revoked: false,
+  })),
+}));
+jest.mock('../../../../hooks/useAuthorizationIdentities', () => {
+  const identities = [{identityID: 'iUser', systemID: 'iSys', title: 'maya@'}];
+  return {useAuthorizationIdentities: () => identities};
+});
+
+const React = require('react');
+const {act, create} = require('react-test-renderer');
+const {SafeAreaProvider} = require('react-native-safe-area-context');
+const {AUTHORIZATION_STATUS} = require('../../../../utils/appAuthorization/constants');
+const SlideToConfirm = require('../../../../components/SlideToConfirm').default;
+const AppConnectRequest = require('../AppConnectRequest').default;
+
+const baseReview = status => ({
+  status,
+  systemId: 'iSys',
+  appId: 'iApp',
+  appName: 'Journal@',
+  delegateId: 'iDelegate',
+  delegateName: 'device42.Journal@',
+  expiryTime: 2000000000,
+  offers: [],
+  selectedIdentity: {identityID: 'iUser', systemID: 'iSys'},
+  selectionsLocked: status !== AUTHORIZATION_STATUS.REVIEW,
+  storageBindings: [],
+  hasResponseDestination: true,
+});
+
+const texts = view =>
+  view.root.findAll(node => typeof node.props?.children === 'string' || Array.isArray(node.props?.children))
+    .flatMap(node => [].concat(node.props.children))
+    .filter(child => typeof child === 'string');
+
+const flush = async () => {
+  for (let i = 0; i < 6; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+};
+
+const render = async () => {
+  let view;
+  await act(async () => {
+    view = create(
+      <SafeAreaProvider
+        initialMetrics={{frame: {x: 0, y: 0, width: 390, height: 844}, insets: {top: 47, right: 0, bottom: 34, left: 0}}}>
+        <AppConnectRequest
+          route={{params: {jobId: 'job'}}}
+          navigation={{canGoBack: () => false, dispatch: jest.fn(), navigate: jest.fn(), goBack: jest.fn()}}
+        />
+      </SafeAreaProvider>,
+    );
+  });
+  await flush();
+  return view;
+};
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  mockState = {
+    authentication: {activeAccount: {accountHash: 'profile', keys: {VRSCTEST: {dlight_private: {}}}}, signedIn: true},
+    channelStore_verusid: {authorizationJobs: {}},
+  };
+});
+
+it('shows the review with Continue, then the fee review with the slide', async () => {
+  mockReview = baseReview(AUTHORIZATION_STATUS.REVIEW);
+  let feeAnswer;
+  mockApprove.mockImplementation(async (jobId, selection, context) => {
+    feeAnswer = context.confirmFees({
+      systemID: 'iSys',
+      identityID: 'iUser',
+      transactionCount: 1,
+      fees: [{currency: 'iSys', atomic: '10000', coins: '0.0001', ticker: 'VRSCTEST'}],
+    });
+    await feeAnswer;
+    return {status: AUTHORIZATION_STATUS.WAITING};
+  });
+  const view = await render();
+  expect(texts(view)).toEqual(expect.arrayContaining(['Continue', 'Cancel', 'How connecting works']));
+  expect(view.root.findAllByType(SlideToConfirm)).toHaveLength(0);
+
+  const continueButton = view.root.findAll(node => node.props?.children === 'Continue' && typeof node.props.onPress === 'function')[0];
+  // The approval waits for the fee answer; do not await it here.
+  await act(async () => {
+    continueButton.props.onPress();
+  });
+  await flush();
+  const slide = view.root.findByType(SlideToConfirm);
+  expect(slide.props.label).toBe('Slide to connect');
+  expect(texts(view)).toEqual(expect.arrayContaining(['Network fee', '0.0001 VRSCTEST', 'Wallet funds']));
+  expect(mockApprove).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  [AUTHORIZATION_STATUS.WAITING, 'Connection sent', 'Go to Home'],
+  [AUTHORIZATION_STATUS.CONFIRMED, 'Connected', 'Notify app'],
+  [AUTHORIZATION_STATUS.DELIVERED, 'The app has the answer', 'Notify app again'],
+])('shows the %s result sheet', async (status, title, action) => {
+  mockReview = baseReview(status);
+  const view = await render();
+  expect(texts(view)).toEqual(expect.arrayContaining([title, action]));
+  expect(view.root.findAllByType(SlideToConfirm)).toHaveLength(0);
+});

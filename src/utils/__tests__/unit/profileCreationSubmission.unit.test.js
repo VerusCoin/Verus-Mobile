@@ -76,6 +76,7 @@ describe('profile creation submissions', () => {
     mockShowWalletSetup.mockResolvedValue();
     mockFinishWalletSetup.mockResolvedValue();
     mockFailWalletSetup.mockReturnValue(true);
+    delete mockState.deeplink;
     jest.spyOn(console, 'error').mockImplementation(() => {});
   });
 
@@ -113,6 +114,16 @@ describe('profile creation submissions', () => {
       return find('ImportText').props.onComplete;
     };
   };
+
+  it.each([false, true])('honors useSeedAsZ=%s', async useSeedAsZ => {
+    const seed = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+    const submit = renderProfile();
+    await act(async () => submit(seed, false, useSeedAsZ));
+
+    expect(mockCreateProfileFromSeed).toHaveBeenCalledWith(
+      expect.objectContaining({seed, includeDlightSeed: useSeedAsZ}),
+    );
+  });
 
   it('starts only one creation for repeated callbacks before the next render', async () => {
     const pending = deferred();

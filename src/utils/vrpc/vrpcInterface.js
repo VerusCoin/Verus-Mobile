@@ -320,6 +320,9 @@ class CachedVerusdRpcInterface extends VerusdRpcInterface {
   /** Keep the single-request API and its throwing behavior for transport errors. */
   async request(req, {skipCache = false} = {}) {
     if (Array.isArray(req)) return this.requestMany(req, skipCache ? {cacheMethods: []} : undefined);
+    // A broadcast has already passed its final consent and expiry checks.
+    // Hand it to the transport before a timer or cache read can outlive them.
+    if (req.cmd === 'sendrawtransaction') return super.request(req);
     req = compatibleGetBlockRequest(req);
 
     const cacheId = getVrpcResponseCacheKey(this.chain, this.endpoint, req);

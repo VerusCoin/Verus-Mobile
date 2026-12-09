@@ -80,6 +80,10 @@ export const assertAndUseVerifiedInputValues = inputs => {
   });
 };
 
+/**
+ * Used only at the "Low" verification level, where previous transactions are
+ * not fetched. The Electrum-reported values are the only ones available.
+ */
 export const assertAndUseReportedInputValues = inputs => {
   if (!Array.isArray(inputs) || inputs.length === 0) {
     throw new Error("Cannot construct a transaction without inputs.");

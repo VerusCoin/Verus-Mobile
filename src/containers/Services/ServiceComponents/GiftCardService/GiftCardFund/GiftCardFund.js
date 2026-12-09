@@ -1626,6 +1626,8 @@ const GiftCardFund = props => {
       setOperationText('Submitting signed gift card funding transactions...');
 
       const fundingResult = await broadcastGiftCardFunding({
+        activeAccount,
+        activeCoinsForUser,
         preflightPlan,
         pendingBroadcast: pendingFunding,
         loadPendingBroadcast: async () => {
