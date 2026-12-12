@@ -1099,11 +1099,28 @@ function AppConnectRequestContent({route, navigation}) {
         // refresh or invalid request must not hide that it succeeded.
         after: result => {
           cancelPending.current = null;
-          // The saved local review carries no offers; keep the names they gave.
-          setReview(previous => ({
-            ...result,
-            offers: result.offers?.length ? result.offers : previous?.offers || [],
-          }));
+          // The saved local review is built offline: no offers, the app name
+          // is its raw i-address, and the install name or keys may be missing.
+          // Keep the display data the card already had.
+          setReview(previous => {
+            const named = (name, id, earlier) =>
+              name && name !== id ? name : earlier && earlier !== id ? earlier : name;
+            return {
+              ...result,
+              offers: result.offers?.length ? result.offers : previous?.offers || [],
+              appName: named(result.appName, result.appId, previous?.appName),
+              delegateName: named(result.delegateName, result.delegateId, previous?.delegateName),
+              ...(result.delegateAuthorities?.length || !previous?.delegateAuthorities?.length
+                ? {}
+                : {
+                  delegateAuthorities: previous.delegateAuthorities,
+                  delegateThreshold: previous.delegateThreshold,
+                  delegateRevision: previous.delegateRevision,
+                }),
+              requestedUserID: result.requestedUserID ?? previous?.requestedUserID,
+              appEncryption: result.appEncryption ?? previous?.appEncryption,
+            };
+          });
           chooseIdentity(result.selectedIdentity || selectedIdentity);
           setStorageBindings(result.storageBindings || []);
           setPassword('');

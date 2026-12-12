@@ -238,12 +238,16 @@ it('keeps identity names on the request card after the request is cancelled', as
   };
   mockReview = review;
   // The saved local review of his engine carries no offers.
-  mockCancel.mockImplementation(async () => ({
+  const local = {
     ...review, status: AUTHORIZATION_STATUS.CANCELLED, selectionsLocked: true, offers: [],
-  }));
+    appName: review.appId, delegateName: review.delegateId,
+  };
+  mockCancel.mockImplementation(async () => local);
   const view = await render();
   expect(plain(view)).toContain('alice.VRSCTEST@');
-  mockReview = {...review, status: AUTHORIZATION_STATUS.CANCELLED, selectionsLocked: true, offers: []};
+  expect(plain(view)).toContain('Journal@');
+  expect(plain(view)).toContain('device42.Journal@');
+  mockReview = local;
   await act(async () => pressable(view, 'Cancel').props.onPress());
   await flush();
   await act(async () => pressable(view, 'Cancel request').props.onPress());
@@ -253,4 +257,8 @@ it('keeps identity names on the request card after the request is cancelled', as
   expect(texts(view)).toContain('Request cancelled');
   expect(plain(view)).toContain('alice.VRSCTEST@');
   expect(plain(view)).not.toContain('iOther');
+  expect(plain(view)).toContain('Journal@');
+  expect(plain(view)).toContain('device42.Journal@');
+  expect(plain(view)).not.toContain('iApp');
+  expect(plain(view)).not.toContain('iDelegate');
 });
