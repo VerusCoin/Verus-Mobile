@@ -4168,3 +4168,22 @@ legacy files; their route names now open `AppConnectRequest` and
 Evidence (branch `claude/app-auth-integration`): Jest import test of every new
 screen passes; `check:design`, `check:safe-areas --changed` and
 `check:search-fields` pass. Not run: bundle builds, simulator or device.
+
+2026-12-12, upstream 8c143fb0f, 63fe278bc, 1bcad65c0 (branch
+`claude/app-auth-signin-port`): an identity that already approved this install
+signs in with no transaction and no fee.
+
+- [x] Checking and Sign in stages (plain primary "Sign in" button, as Notify
+  app; the slide stays for the fee), "Signed in" result.
+- [x] New install of a connected app row, with the approval problem.
+- [x] Gift left unclaimed when a connection is continued; Use the gift instead,
+  Continue without the gift.
+- [x] Identity names in errors; picker shows Already approved this install /
+  Already connected to this app; storage row only in Continue review, Kept
+  from your existing connection.
+- [ ] iOS check of the new states, light and dark, normal and iPhone SE.
+
+Evidence: Connect stage tests cover checking, signin and the unclaimed gift;
+app auth, delegation, encryption, Connected apps and DeepLink suites pass
+except the 4 known `appEncryptionReviewSession` tests; `check:design` and
+`check:safe-areas` pass. Not run here: bundle builds, simulator.

@@ -24,6 +24,7 @@ import {signGenericResponse} from '../api/channels/vrpc/requests/signGenericResp
 import {assertShieldedSeedConfigured} from '../crypto/getKeyMaterial';
 import {refreshLinkedIdentityWallet} from '../identityManagement/unlinkAfterUpdate';
 import {assertExperimentalGenericRequestAllowed} from '../deeplink/experimentalDeeplinks';
+import {findCurrentAppApproval} from '../deeplink/validator/appEncryptionAuthorization';
 import {
   assertAppEncryptionSystem,
   assertAppEncryptionUser,
@@ -63,6 +64,7 @@ import {
   updateAuthorizationJob,
   withAuthorizationJob,
 } from './jobs';
+import {getAuthorizationConnection} from './reviewSelections';
 import {
   assertAvailableAppStorage,
   pendingStorageForOtherApps,
@@ -93,6 +95,10 @@ const assertNotCancelled = job => {
 // What a submission changes on the open review, from the saved job alone.
 const savedReview = (job, context) => ({
   ...summarize(job, context),
+  // Answered from an approval that already existed, with no transaction.
+  ...(job.signedIn ? {signedIn: true} : {}),
+  // The saved approval leaves the request's gift with its donor.
+  ...(job.ignoreGift ? {giftIgnored: true} : {}),
   selectedIdentity: job.selectedIdentity,
   // A broadcast transaction carries the saved selection. Before that it is
   // only the choice the user last reviewed, and stays editable.
@@ -255,10 +261,12 @@ const authorizationGrant = (job, records, rootSystemID, delegate, delegator) =>
   });
 
 // A request may gift assets to an existing identity. The wallet checks the full
-// authority graph when the selected response identity is itself a gift.
+// authority graph when the selected response identity is itself a gift. A gift
+// left unclaimed gave the wallet nothing to check.
 const responseIdentityControlContext = (job, context) => ({
   ...context,
   requireAuthorityControl:
+    !job.ignoreGift &&
     job.giftDiscovery?.systems.some(
       system =>
         system.systemId === job.selectedIdentity.systemID &&
@@ -349,6 +357,13 @@ const submitAuthorizationPlan = async (job, selection, context) => {
   const storageBindings = locked
     ? job.storageBindings || []
     : normalizedBindings(selection.storageBindings, job.systemId);
+  // A gift takes part unless this approval leaves it unclaimed. A transaction
+  // already on chain keeps the choice it was planned with.
+  const ignoreGift =
+    job.hasGift === true &&
+    (locked ? job.ignoreGift === true : selection.ignoreGift === true);
+  const planned =
+    ignoreGift === (job.ignoreGift === true) ? job : {...job, ignoreGift};
   let signingKeys;
 
   try {
@@ -382,7 +397,7 @@ const submitAuthorizationPlan = async (job, selection, context) => {
       }
 
       const plan = await prepareAuthorizationPlan(
-        job,
+        planned,
         {
           selectedIdentity,
           storageBindings,
@@ -515,7 +530,14 @@ const submitAuthorizationPlan = async (job, selection, context) => {
             ),
           );
         }
-        return {...current, ...prepared.approved};
+        // Only an approval that leaves its gift unclaimed carries the flag.
+        // eslint-disable-next-line no-unused-vars
+        const {ignoreGift: previous, ...rest} = current;
+        return {
+          ...rest,
+          ...prepared.approved,
+          ...(ignoreGift ? {ignoreGift: true} : {}),
+        };
       },
       context,
     );
@@ -737,6 +759,318 @@ const reconcileJob = async (job, context) => {
 };
 
 /**
+ * Derive the requested channel, then build, encrypt, sign and hand over the
+ * reply for an approval that is confirmed on chain. `storage` lists the
+ * identities that approval shares, and `signer` adds to the signing context.
+ * Nothing of the response is saved: a retry derives and signs it again.
+ */
+const sendAuthorizationResponse = async (
+  job,
+  request,
+  {selectedIdentity, storage, signer},
+  context,
+  onManualExport,
+) => {
+  const source = authorizationSource(job.systemId, context);
+  const user = await loadIdentityRevision(source, selectedIdentity);
+  // The caller has already applied the deadline rule of its own path.
+  const {appEncryption} = validateAppAuthorizationRequest(request, {
+    checkExpiry: false,
+  });
+
+  let appEncryptionResponse;
+  if (appEncryption) {
+    await assertAppEncryptionUser(request, selectedIdentity, context, user);
+    const {
+      deriveEncryptedAppEncryptionResponse,
+      buildEncryptedAppEncryptionResponseDetail,
+    } = require('../deeplink/handlers/appEncryptionRequestHandler');
+    const result = await deriveEncryptedAppEncryptionResponse({
+      encryptionRequest: appEncryption,
+      responseSignerID: selectedIdentity.identityID,
+      coinObj: source.coin,
+      appScopeID: job.appId,
+      context,
+    });
+    appEncryptionResponse = buildEncryptedAppEncryptionResponseDetail(
+      appEncryption,
+      DataDescriptor.fromJson(result.encryptedDescriptorJson),
+    );
+  }
+
+  let response = createAppAuthorizationResponse(request, {
+    user: {...selectedIdentity, parentID: user.identity.parent},
+    outcome: AppAuthorizationOutcome.SUCCESS,
+    ...(appEncryptionResponse ? {appEncryptionResponse} : {}),
+    ...(storage?.length
+      ? {
+          storageIDs: storage.map(binding => ({
+            storageID: CompactIAddressObject.fromAddress(binding.storageID),
+            systemID:
+              binding.storageSystemID &&
+              binding.storageSystemID !== job.systemId
+                ? CompactIAddressObject.fromAddress(binding.storageSystemID)
+                : undefined,
+          })),
+        }
+      : {}),
+  });
+  response = await encryptGenericResponseDetails({request, response});
+
+  // The shared signer proves control of the user identity again after
+  // unlocking, and signs with every key of its threshold.
+  response = await signGenericResponse(source.coin, response, {
+    ...signer,
+    request,
+  });
+  assertAuthorizationContext(context);
+
+  if (onManualExport && !getGenericResponseUri(request.responseURIs)) {
+    onManualExport(response);
+  } else {
+    await deliverGenericResponse(request, response);
+  }
+};
+
+const requiresSharedStorage = request =>
+  !validateAppAuthorizationRequest(request, {checkExpiry: false})
+    .authorization.flags.and(
+      AppAuthorizationRequestDetails.FLAG_REQUIRES_SHARED_STORAGE,
+    )
+    .isZero();
+
+/**
+ * The approval `user` already holds for the instance that signed `request`,
+ * when it also gives the app what this request requires. Null means the
+ * request needs an approval of its own.
+ */
+const findSatisfyingApproval = async (request, user, context) => {
+  const approval = await findCurrentAppApproval(request, user, context);
+
+  return approval &&
+    (approval.storageIdentities.length || !requiresSharedStorage(request))
+    ? approval
+    : null;
+};
+
+// The linked user identities on a request's signing system. Shared storage is
+// never a user, and linkage only supplies candidates.
+const linkedUsersOn = (serviceData, source) => {
+  const users = new Map();
+
+  for (const chain of new Set([source.coin.id, source.systemID])) {
+    const storage = serviceData.storage_ids?.[chain] || {};
+    for (const identityID of Object.keys(serviceData.linked_ids?.[chain] || {})) {
+      if (!storage[identityID]) {
+        users.set(identityID, {identityID, systemID: source.systemID});
+      }
+    }
+  }
+
+  return [...users.values()];
+};
+
+/**
+ * The identities of this profile that already approved the request's app, and
+ * whether each approved this very instance. The review continues one of these
+ * connections instead of proposing a new one. They are candidates read from
+ * each identity's own credentials: the one that is chosen is verified again
+ * before anything is signed. An identity that cannot be read, or that the
+ * request's signed constraints exclude, is not a candidate.
+ */
+export const loadAuthorizationConnections = async (jobId, options) => {
+  const context = captureAuthorizationContext(options);
+  const {job, serviceData} = await readAuthorizationJob(jobId, context);
+  if (job.cancelled || job.delivered || job.receipts?.length) return [];
+
+  const {authentication} = validateAppAuthorizationRequest(
+    requestFromAuthorizationJob(job),
+    {checkExpiry: false},
+  );
+  // One scan derives the profile's candidate keys once.
+  const walletKeys = new Map();
+  const found = await Promise.all(
+    linkedUsersOn(serviceData, authorizationSource(job.systemId, context)).map(
+      async user => {
+        try {
+          return await withAuthorizationReadScope(
+            {...context, displayOnly: true, walletKeys},
+            async scoped => {
+              const current = await loadIdentityRevision(
+                authorizationSource(user.systemID, scoped),
+                user,
+              );
+              validateAuthenticationRecipient(authentication, {
+                ...user,
+                parentID: current.identity.parent,
+              });
+              // An approval is encrypted to this address. Without one there
+              // is nothing to read, and no keys need opening.
+              if (!current.identity.privateaddress) return null;
+
+              const connection = getAuthorizationConnection(
+                await loadAuthorizationCredentials(user, scoped),
+                job,
+              );
+              return connection && {...user, instance: connection === 'instance'};
+            },
+          );
+        } catch (error) {
+          assertAuthorizationContext(context);
+          if (error.code === 'SESSION_CHANGED') throw error;
+          return null;
+        }
+      },
+    ),
+  );
+
+  return found.filter(Boolean);
+};
+
+/**
+ * How the selected identity relates to a request under review: 'instance'
+ * when its approval of this very instance verifies completely and covers what
+ * the request requires, 'app' when it approved the app but this instance
+ * still needs an approval, and null when it approved neither. `problem`
+ * explains an approval of this instance that could not be checked. Display
+ * only: signing in verifies the approval again.
+ */
+export const loadAuthorizationRelationship = (jobId, user, options) =>
+  withAuthorizationReadScope(
+    {...captureAuthorizationContext(options), displayOnly: true},
+    async context => {
+      const job = await getAuthorizationJob(jobId, context);
+      const connection = getAuthorizationConnection(
+        await loadAuthorizationCredentials(user, context),
+        job,
+      );
+      if (connection !== 'instance') return {relationship: connection};
+
+      try {
+        const approval = await findSatisfyingApproval(
+          requestFromAuthorizationJob(job),
+          user,
+          context,
+        );
+        return {relationship: approval ? 'instance' : 'app'};
+      } catch (error) {
+        assertAuthorizationContext(context);
+        if (error.code === 'SESSION_CHANGED') throw error;
+        return {
+          relationship: 'app',
+          problem:
+            error.message || 'The existing approval could not be checked.',
+        };
+      }
+    },
+  );
+
+/**
+ * Answer a request from an approval the selected identity already holds.
+ * Nothing is sent to the chain and no fee is paid: the reply reports the
+ * storage of that approval and derives the requested channel again. A gift in
+ * the request is left unclaimed. Admission enforces the signed deadline, since
+ * no transaction was ever submitted for this request.
+ */
+const signInWithApproval = async (
+  job,
+  selectedIdentity,
+  context,
+  onManualExport,
+) => {
+  if (!selectedIdentity?.identityID || !selectedIdentity.systemID) {
+    throw new Error('Select the identity that approved this app instance.');
+  }
+
+  // One read scope covers admission and the approval, and checks both again
+  // as it closes.
+  const {request, approval} = await withAuthorizationReadScope(
+    context,
+    async scoped => {
+      const admitted = await checkAdmission(job, scoped);
+      return {
+        request: admitted.request,
+        approval: await findSatisfyingApproval(
+          admitted.request,
+          selectedIdentity,
+          scoped,
+        ),
+      };
+    },
+  );
+  if (!approval) {
+    throw Object.assign(
+      new Error(
+        'This identity has no current approval that covers this request. Review and approve the app instance instead.',
+      ),
+      {code: 'AUTHORIZATION_NOT_APPROVED'},
+    );
+  }
+
+  await sendAuthorizationResponse(
+    job,
+    request,
+    {
+      selectedIdentity,
+      storage: approval.storageIdentities.map(({identityID, systemID}) => ({
+        storageID: identityID,
+        storageSystemID: systemID,
+      })),
+      // An identity with an approval of its own was never this request's gift.
+      signer: {...context, requireAuthorityControl: false},
+    },
+    context,
+    onManualExport,
+  );
+
+  // Record delivery after the callback returns. This request approved nothing
+  // itself, so a selection saved by an abandoned approval, and the donor key
+  // of a gift it never claimed, are dropped with it.
+  return summarize(
+    await updateAuthorizationJob(
+      job.id,
+      // eslint-disable-next-line no-unused-vars
+      ({giftDiscovery, grantID, storageBindings, ignoreGift, ...current}) => ({
+        ...current,
+        selectedIdentity,
+        signedIn: true,
+        delivered: true,
+      }),
+      context,
+    ),
+    context,
+  );
+};
+
+export const signInAuthorization = async (
+  jobId,
+  selection,
+  options,
+  onManualExport,
+) =>
+  withAuthorizationJob(
+    jobId,
+    captureAuthorizationContext(options),
+    async context => {
+      const job = await getAuthorizationJob(jobId, context);
+      assertNotCancelled(job);
+      // A request with a transaction of its own reports that approval.
+      if (job.receipts?.length || (job.delivered && !job.signedIn)) {
+        throw new Error(
+          'This request already has an approval of its own. Continue it instead of signing in.',
+        );
+      }
+
+      return signInWithApproval(
+        job,
+        job.signedIn ? job.selectedIdentity : selection?.selectedIdentity,
+        context,
+        onManualExport,
+      );
+    },
+  );
+
+/**
  * Sign a response reporting the confirmed approval and hand it to the app.
  * Nothing of the response is saved: a retry derives and signs it again.
  */
@@ -751,6 +1085,17 @@ export const deliverAuthorizationResponse = async (
     async context => {
       const job = await getAuthorizationJob(jobId, context);
       assertNotCancelled(job);
+      // A request answered by signing in has no transaction to report. Its
+      // reply is checked against the existing approval on every delivery.
+      if (job.signedIn) {
+        return signInWithApproval(
+          job,
+          job.selectedIdentity,
+          context,
+          onManualExport,
+        );
+      }
+
       const request = requestFromAuthorizationJob(job);
       assertAppEncryptionSystem(request, job.selectedIdentity);
 
@@ -759,71 +1104,21 @@ export const deliverAuthorizationResponse = async (
         throw new Error('Wait for the authorization transaction to confirm.');
       }
 
-      const source = authorizationSource(job.systemId, context);
-      const user = await loadIdentityRevision(source, job.selectedIdentity);
       // A grant submitted on time may confirm after the request expires.
-      const {appEncryption} = validateAppAuthorizationRequest(request, {
-        checkExpiry: false,
-      });
-
-      let appEncryptionResponse;
-      if (appEncryption) {
-        await assertAppEncryptionUser(
-          request,
-          job.selectedIdentity,
-          context,
-          user,
-        );
-        const {
-          deriveEncryptedAppEncryptionResponse,
-          buildEncryptedAppEncryptionResponseDetail,
-        } = require('../deeplink/handlers/appEncryptionRequestHandler');
-        const result = await deriveEncryptedAppEncryptionResponse({
-          encryptionRequest: appEncryption,
-          responseSignerID: job.selectedIdentity.identityID,
-          coinObj: source.coin,
-          appScopeID: job.appId,
-          context,
-        });
-        appEncryptionResponse = buildEncryptedAppEncryptionResponseDetail(
-          appEncryption,
-          DataDescriptor.fromJson(result.encryptedDescriptorJson),
-        );
-      }
-
-      let response = createAppAuthorizationResponse(request, {
-        user: {...job.selectedIdentity, parentID: user.identity.parent},
-        outcome: AppAuthorizationOutcome.SUCCESS,
-        ...(appEncryptionResponse ? {appEncryptionResponse} : {}),
-        ...(job.storageBindings?.length
-          ? {
-              storageIDs: job.storageBindings.map(binding => ({
-                storageID: CompactIAddressObject.fromAddress(binding.storageID),
-                systemID:
-                  binding.storageSystemID &&
-                  binding.storageSystemID !== job.systemId
-                    ? CompactIAddressObject.fromAddress(binding.storageSystemID)
-                    : undefined,
-              })),
-            }
-          : {}),
-      });
-      response = await encryptGenericResponseDetails({request, response});
-
-      // The shared signer proves control of the user identity again after
-      // unlocking, and signs with every key of its threshold.
-      response = await signGenericResponse(source.coin, response, {
-        ...responseIdentityControlContext(job, context),
+      await sendAuthorizationResponse(
+        job,
         request,
-        grantConfirmed: true,
-      });
-      assertAuthorizationContext(context);
-
-      if (onManualExport && !getGenericResponseUri(request.responseURIs)) {
-        onManualExport(response);
-      } else {
-        await deliverGenericResponse(request, response);
-      }
+        {
+          selectedIdentity: job.selectedIdentity,
+          storage: job.storageBindings,
+          signer: {
+            ...responseIdentityControlContext(job, context),
+            grantConfirmed: true,
+          },
+        },
+        context,
+        onManualExport,
+      );
 
       // Record delivery after the callback returns. A suspended wallet can
       // retry. The gift's donor key has no further use.

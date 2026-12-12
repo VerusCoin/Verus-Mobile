@@ -244,6 +244,53 @@ it('ignores records of formats it does not understand and drops them on the next
   expect(Object.keys(mockData.authorizationJobs.jobs)).toEqual([job.id]);
 });
 
+it('drops a finished sign-in with the next request once its own request has expired', async () => {
+  const HOUR = 60 * 60 * 1000;
+  const signedIn = await createAuthorizationJob(request(1));
+  const approved = await createAuthorizationJob(request(5));
+  const open = await createAuthorizationJob(request(6));
+  await updateAuthorizationJob(signedIn.id, {signedIn: true, delivered: true});
+  await updateAuthorizationJob(approved.id, {delivered: true});
+
+  // Before the deadline it can still be answered again, so it stays.
+  await createAuthorizationJob(request(7));
+  expect(Object.keys(mockData.authorizationJobs.jobs)).toHaveLength(4);
+
+  const later = Date.now() + 25 * HOUR;
+  jest.spyOn(Date, 'now').mockReturnValue(later);
+  try {
+    // Writing to an existing request never removes another one.
+    await updateAuthorizationJob(open.id, {cancelled: true});
+    expect(mockData.authorizationJobs.jobs[signedIn.id]).toBeDefined();
+
+    const next = createAppAuthorizationRequest({
+      appID: address(8),
+      delegate: {identityID: address(2), systemID: address(3)},
+      requestID: address(4),
+      createdAt: new BigNumber(Math.floor(later / 1000)),
+      expiryTime: new BigNumber(Math.floor(later / 1000) + 3600),
+      encryptResponseToAddress: new SaplingPaymentAddress({
+        d: Buffer.alloc(11, 1),
+        pkD: Buffer.alloc(32, 2),
+      }),
+    });
+    next.signature.signatureAsVch = Buffer.from('structural fixture signature');
+    await createAuthorizationJob(next);
+  } finally {
+    Date.now.mockRestore();
+  }
+
+  const saved = mockData.authorizationJobs.jobs;
+  // Only the sign-in goes: it changed nothing and can no longer be answered.
+  // An approval, and a request that was never answered, keep their records.
+  expect(saved[signedIn.id]).toBeUndefined();
+  expect(saved[approved.id]).toMatchObject({delivered: true});
+  expect(saved[open.id]).toMatchObject({cancelled: true});
+  expect(Object.keys(saved)).toHaveLength(4);
+  const published = mockDispatch.mock.calls.at(-1)[0].payload.authorizationJobs;
+  expect(published[signedIn.id]).toBeUndefined();
+});
+
 describe('derived state', () => {
   const systemId = 'chain';
   const base = {id: 'job', systemId, expiryTime: 2000};

@@ -40,6 +40,7 @@ import {
 import {
   assertAppEncryptionAuthorization,
   assertDelegatedResponseRelease,
+  findCurrentAppApproval,
   getStorageLoginResponse,
   assertPreparedAppEncryptionGrant,
   assertSignedRequestAuthorization,
@@ -400,6 +401,129 @@ it.each(['delegate', 'app'])('withholds a prepared key when the %s signing autho
 
   await expect(assertPreparedAppEncryptionGrant(request, user, {}))
     .rejects.toThrow(/no current app approval/i);
+});
+
+describe('an authorization request from an instance that is already approved', () => {
+  // The handshake an app sends whether or not this wallet has seen it before.
+  const handshake = (keys = [retainedKey], options = {}) => {
+    const request = createAppAuthorizationRequest({
+      appID,
+      delegate: {systemID, identityID: delegateID},
+      requestID: toIAddress('request', 'VRSC'),
+      createdAt: new BigNumber(now()),
+      expiryTime: new BigNumber(now() + 3600),
+      salt: Buffer.alloc(32, 2),
+      encryptResponseToAddress: new SaplingPaymentAddress({
+        d: Buffer.alloc(11, 3),
+        pkD: Buffer.alloc(32, 4),
+      }),
+      ...options,
+    });
+    request.setSigned();
+    const signatures = new IdentitySignature(
+      networks.verus, 2, EHashTypes.HASH_SHA256, SIGNED_HEIGHT, [], systemID, delegateID,
+    );
+    keys.forEach(key =>
+      signatures.signHashOffline(
+        request.getDetailsIdentitySignatureHash(SIGNED_HEIGHT),
+        key,
+      ),
+    );
+    const bytes = Buffer.alloc(7 + 66 * keys.length);
+    signatures.toBuffer(bytes);
+    request.signature.signatureAsVch = bytes;
+    return request;
+  };
+  const grantID = '55'.repeat(32);
+
+  it('finds the approval the user already holds, with the storage it shares', async () => {
+    const request = handshake();
+    await expect(findCurrentAppApproval(request, user, {})).resolves.toEqual({
+      grantID,
+      storageIdentities: [],
+    });
+
+    const {record: grant, source} = mockRecords[0];
+    const storageID = toIAddress('storage', 'VRSC');
+    const binding = new AuthorizationStorageBindingCredential({
+      version: AuthorizationStorageBindingCredential.VERSION_CURRENT,
+      grantID, relationshipIndex: 0, storageID, storageSystemID: systemID,
+    });
+    grant.data.flags = AuthorizationCredential.FLAG_CONTAINS_STORAGE_BINDINGS;
+    grant.data.storageManifestHash = deriveAppAuthorizationStorageManifest([binding]);
+    mockRecords.push({record: binding, source});
+    const storageControl = jest
+      .spyOn(require('../../appAuthorization/controls'), 'assertAuthorizationStorageControl')
+      .mockResolvedValue(true);
+
+    await expect(findCurrentAppApproval(request, user, {})).resolves.toEqual({
+      grantID,
+      storageIdentities: [{identityID: storageID, systemID}],
+    });
+
+    // Storage the wallet no longer controls cannot be reported as shared.
+    storageControl.mockRejectedValue(new Error('Storage control changed.'));
+    await expect(findCurrentAppApproval(request, user, {})).resolves.toBeNull();
+  });
+
+  it('has no deadline of its own: the caller decides whether an expired request is answered', async () => {
+    const request = handshake();
+    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
+    await expect(findCurrentAppApproval(request, user, {})).resolves.toMatchObject({grantID});
+  });
+
+  it.each([
+    ['the instance was removed', () => { mockRecords = []; }],
+    ['the delegate no longer holds the approved key', () => {
+      mockCurrent = revision(delegateID, [addedKey], '22'.repeat(32), 110);
+    }],
+    ['the app signing authority changed', () => {
+      mockApp = revision(appID, [userKey], '33'.repeat(32), 110);
+    }],
+    ['the approval belongs to another identity', () => {
+      mockRecords = recordsFor({...user, identityID: toIAddress('someone', 'VRSC')});
+    }],
+  ])('finds none when %s', async (_reason, change) => {
+    const request = handshake();
+    change();
+    await expect(findCurrentAppApproval(request, user, {})).resolves.toBeNull();
+  });
+
+  it('finds none for a request signed by a key the user never approved', async () => {
+    // The added key signs for the delegate today, but was not approved.
+    await expect(findCurrentAppApproval(handshake([addedKey]), user, {}))
+      .resolves.toBeNull();
+    await expect(findCurrentAppApproval(handshake([userKey]), user, {}))
+      .resolves.toBeNull();
+  });
+
+  it('keeps the request’s signed recipient constraints', async () => {
+    const other = toIAddress('someone', 'VRSC');
+    const request = handshake([retainedKey], {
+      recipientConstraints: [RecipientConstraint.requiredIDFromAddress(other)],
+    });
+    await expect(findCurrentAppApproval(request, user, {})).resolves.toBeNull();
+  });
+
+  it('fails instead of reporting no approval when the credentials cannot all be read', async () => {
+    mockLoadCredentials.mockImplementation(async candidate => ({
+      ...credentialView(candidate),
+      source: candidate,
+      unreadable: [{index: 2, stage: 'decryption', reason: 'wrong key'}],
+    }));
+    await expect(findCurrentAppApproval(handshake(), user, {})).rejects.toThrow('could not be read');
+  });
+
+  it('requires a signed delegated request, a user and experimental requests', async () => {
+    const request = handshake();
+    await expect(findCurrentAppApproval(request, null, {})).rejects.toThrow('Select a signing identity');
+    await expect(findCurrentAppApproval(new GenericRequest({details: []}), user, {}))
+      .rejects.toThrow('signed delegated request');
+
+    mockState.settings.generalWalletSettings.enableExperimentalGenericRequests = false;
+    await expect(findCurrentAppApproval(request, user, {})).rejects.toThrow(/experimental and disabled/);
+    expect(mockLoadCredentials).not.toHaveBeenCalled();
+  });
 });
 
 describe('release of a saved delegated response', () => {

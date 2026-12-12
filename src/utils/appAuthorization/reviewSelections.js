@@ -90,10 +90,90 @@ export const getExistingAuthorizationStorageBindings = (
   return existing;
 };
 
+/**
+ * What the identity behind `view` has already approved of a request's app:
+ * 'instance' when a grant names this very delegate, 'app' when it only names
+ * other instances of the app, and null otherwise. The identities are the ones
+ * the credential loader recovered from each grant's approved revisions. This
+ * finds a connection to continue; it never proves that a grant still holds.
+ */
+export const getAuthorizationConnection = (
+  view,
+  {appId, appSystemId, systemId, delegateId},
+) => {
+  let connection = null;
+
+  for (const {record, identities} of view?.grants || []) {
+    if (
+      identities?.appID !== appId ||
+      record.getDelegatorSystemID(view.rootSystemID) !==
+        (appSystemId || systemId)
+    ) {
+      continue;
+    }
+    if (
+      identities.delegateID === delegateId &&
+      record.getDelegateSystemID(view.rootSystemID) === systemId
+    ) {
+      return 'instance';
+    }
+    connection = 'app';
+  }
+
+  return connection;
+};
+
+/**
+ * Whether a request's gift takes part in the approval being reviewed. A gift
+ * sets up a new connection, so it stays unclaimed while the chosen identity
+ * continues a connection it already has, unless the user asks for it. With no
+ * identity chosen yet, an existing connection will be proposed first.
+ */
+export const usesAuthorizationGift = (
+  hasGift,
+  optedIn,
+  connections,
+  identity,
+) =>
+  !!hasGift &&
+  (optedIn ||
+    !(identity
+      ? (connections || []).some(
+          item =>
+            item.identityID === identity.identityID &&
+            item.systemID === identity.systemID,
+        )
+      : connections?.length > 0));
+
+/**
+ * The offers that can fill a role. An unclaimed gift supplies nothing: its
+ * identities stay with the donor, so only offers this wallet already holds
+ * remain usable.
+ */
+export const getUsableAuthorizationOffers = (review, identities, giftUsed) => {
+  const offers = review.offers || [];
+  if (!review.hasGift || giftUsed) return offers;
+
+  const held = new Set(
+    identities.map(identity => `${identity.systemID}:${identity.identityID}`),
+  );
+  return offers.filter(offer =>
+    held.has(`${offer.systemID || review.systemId}:${offer.identityID}`),
+  );
+};
+
 // These are review defaults, not ownership evidence. The authorization planner
 // still verifies every selected identity and the signed recipient constraints.
-export const getAuthorizationSelectionDefaults = (review, gift, identities) => {
-  const offers = review.offers || [];
+// `connections` are the profile's identities that already approved this app,
+// and `giftUsed` is false while the request's gift is being left unclaimed.
+export const getAuthorizationSelectionDefaults = (
+  review,
+  gift,
+  identities,
+  connections = [],
+  giftUsed = true,
+) => {
+  const offers = getUsableAuthorizationOffers(review, identities, giftUsed);
   const roleIDs = role => [
     ...new Set(
       offers
@@ -101,10 +181,15 @@ export const getAuthorizationSelectionDefaults = (review, gift, identities) => {
         .map(offer => offer.identityID),
     ),
   ];
+  // Every signed storage offer stays excluded from the user and authority
+  // roles, whether or not this review can use it as storage.
+  const offeredStorage = (review.offers || []).filter(
+    offer => offer.role === AppAuthorizationOfferRole.STORAGE,
+  );
   const storageOffers = offers.filter(
     offer => offer.role === AppAuthorizationOfferRole.STORAGE,
   );
-  const localStorage = storageOffers.filter(
+  const localStorage = offeredStorage.filter(
     offer => (offer.systemID || review.systemId) === review.systemId,
   );
   const excludedAuthorities = new Set([
@@ -127,17 +212,37 @@ export const getAuthorizationSelectionDefaults = (review, gift, identities) => {
   ]);
   const excludedUsers = new Set([
     ...excludedAuthorities,
-    ...storageOffers.map(offer => offer.identityID),
+    ...offeredStorage.map(offer => offer.identityID),
   ]);
   const authorities = roleIDs(AppAuthorizationOfferRole.AUTHORITY);
   let userID = review.requestedUserID;
+  let undecided = false;
 
-  if (!userID && authorities.length === 1) userID = authorities[0];
+  if (!userID) {
+    // An identity that already approved this app continues that connection,
+    // ahead of anything the request offers for setting up a new one. One that
+    // approved this very instance comes first. Several equally good
+    // identities remain the user's choice.
+    const connected = (connections || []).filter(
+      item =>
+        item.systemID === review.systemId &&
+        !excludedUsers.has(item.identityID),
+    );
+    const instances = connected.filter(item => item.instance);
+    const candidates = instances.length ? instances : connected;
 
-  if (!userID && !authorities.length) {
+    if (candidates.length === 1) userID = candidates[0].identityID;
+    undecided = candidates.length > 1;
+  }
+
+  if (!userID && !undecided && authorities.length === 1) {
+    userID = authorities[0];
+  }
+
+  if (!userID && !undecided && !authorities.length) {
     // A gift can contain independent identities not listed as role offers.
     // Never infer a storage role for one of those ordinary gifted assets.
-    const gifted = (gift?.identities || []).filter(
+    const gifted = (giftUsed ? gift?.identities || [] : []).filter(
       identity =>
         identity.systemId === review.systemId &&
         !identity.unsupportedReason &&
@@ -148,7 +253,7 @@ export const getAuthorizationSelectionDefaults = (review, gift, identities) => {
     if (giftedIDs.length === 1) userID = giftedIDs[0];
     else if (
       !giftedIDs.length &&
-      (!review.hasGift || (gift && !gift.requiresPassword))
+      (!review.hasGift || !giftUsed || (gift && !gift.requiresPassword))
     ) {
       // Wait for discovery before considering a linked identity, so an empty
       // wallet's intended gifted U cannot lose a race to the inventory hook.

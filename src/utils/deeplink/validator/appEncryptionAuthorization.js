@@ -185,70 +185,108 @@ const grantControlChecks = (view, constraints, context, systemID) => ({
   },
 });
 
+// The one complete grant of `user` for the delegate that signed `request`, or
+// undefined. It checks the request's own signers against the approved and the
+// current delegate authority, whatever the request's detail types, and has no
+// expiry rule of its own.
+const verifyCurrentGrant = async (request, user, scoped) => {
+  const delegate = {
+    identityID: request.signature.identityID.toIAddress(),
+    systemID: request.signature.systemID.toIAddress(),
+  };
+  const app = {
+    identityID: request.appOrDelegatorID.toIAddress(),
+    systemID: request.getDelegatorSystemID(),
+  };
+
+  const source = authorizationSource(delegate.systemID, scoped);
+  const appSource = authorizationRelatedSource(app.systemID, source, scoped);
+  const height = await signedDelegateHeight(source, request);
+  const [signed, current, delegator] = await Promise.all([
+    loadIdentityRevision(source, delegate, height),
+    loadIdentityRevision(source, delegate),
+    assertAppDelegatorProfileSupportedV1(appSource, app),
+  ]);
+
+  const view = await loadAuthorizationCredentials(user, scoped);
+  assertAuthorizationCredentialsComplete(view);
+  await assertAppEncryptionUser(request, user, scoped, view.identity);
+
+  const valid = await verifyDelegatedAppAuthorization({
+    user,
+    delegate,
+    appID: app.identityID,
+    delegatorSystemID: app.systemID,
+    rootSystemID: source.rootSystemID,
+    records: view.records,
+    ...grantControlChecks(
+      view,
+      getAppEncryptionIdentityConstraints(request),
+      scoped,
+      delegate.systemID,
+    ),
+    // The enclosing read scope checks this profile again at handoff.
+    verifyDelegatorProfile: () => delegator,
+    verifyAuthority: credential => {
+      // Credential loading already resolved the original grant revisions.
+      const original = view.grants.find(entry =>
+        entry.record.data.grantID === credential.data.grantID &&
+        entry.identities?.delegateID === delegate.identityID &&
+        entry.identities?.appID === app.identityID,
+      )?.identities;
+
+      if (
+        original &&
+        verifyAppDelegatorState(original.delegator, delegator) &&
+        inspectAuthorizationSigners(request, signed, current, original.delegate).valid
+      ) {
+        return original;
+      }
+    },
+  });
+
+  scoped.assertActive();
+  return valid;
+};
+
 // A frozen response can be delivered after its request deadline. Recheck the
 // effective approval before releasing the bytes the user already signed.
 export const assertPreparedAppEncryptionGrant = (request, user, context) =>
   withAuthorizationReadScope({...context, authorizationSources: undefined}, async scoped => {
-    const delegate = {
-      identityID: request.signature.identityID.toIAddress(),
-      systemID: request.signature.systemID.toIAddress(),
-    };
-    const app = {
-      identityID: request.appOrDelegatorID.toIAddress(),
-      systemID: request.getDelegatorSystemID(),
-    };
-
-    const source = authorizationSource(delegate.systemID, scoped);
-    const appSource = authorizationRelatedSource(app.systemID, source, scoped);
-    const height = await signedDelegateHeight(source, request);
-    const [signed, current, delegator] = await Promise.all([
-      loadIdentityRevision(source, delegate, height),
-      loadIdentityRevision(source, delegate),
-      assertAppDelegatorProfileSupportedV1(appSource, app),
-    ]);
-
-    const view = await loadAuthorizationCredentials(user, scoped);
-    assertAuthorizationCredentialsComplete(view);
-    await assertAppEncryptionUser(request, user, scoped, view.identity);
-
-    const valid = await verifyDelegatedAppAuthorization({
-      user,
-      delegate,
-      appID: app.identityID,
-      delegatorSystemID: app.systemID,
-      rootSystemID: source.rootSystemID,
-      records: view.records,
-      ...grantControlChecks(
-        view,
-        getAppEncryptionIdentityConstraints(request),
-        scoped,
-        delegate.systemID,
-      ),
-      // The enclosing read scope checks this profile again at handoff.
-      verifyDelegatorProfile: () => delegator,
-      verifyAuthority: credential => {
-        // Credential loading already resolved the original grant revisions.
-        const original = view.grants.find(entry =>
-          entry.record.data.grantID === credential.data.grantID &&
-          entry.identities?.delegateID === delegate.identityID &&
-          entry.identities?.appID === app.identityID,
-        )?.identities;
-
-        if (
-          original &&
-          verifyAppDelegatorState(original.delegator, delegator) &&
-          inspectAuthorizationSigners(request, signed, current, original.delegate).valid
-        ) {
-          return original;
-        }
-      },
-    });
-
-    scoped.assertActive();
+    const valid = await verifyCurrentGrant(request, user, scoped);
     if (!valid) throw new Error(NO_CURRENT_APP_APPROVAL);
 
     return valid.record;
   });
+
+/**
+ * The approval `user` already holds for the delegate that signed `request`,
+ * with the storage it names, or null when no complete grant verifies today.
+ * An authorization request from an instance that is already approved is
+ * answered from this instead of writing a second grant. A grant that cannot be
+ * read at all throws. The caller enforces the request's signed deadline, and
+ * shares its read scope so the closing check covers these reads as well.
+ */
+export const findCurrentAppApproval = async (request, user, context) => {
+  if (!request?.isSigned?.() || !request.hasAppOrDelegatorID()) {
+    throw new Error('Expected a signed delegated request.');
+  }
+  if (!user?.identityID || !user.systemID) {
+    throw new Error('Select a signing identity.');
+  }
+  assertDelegatedRequestsEnabled();
+
+  return withAuthorizationReadScope(context, async scoped => {
+    const valid = await verifyCurrentGrant(request, user, scoped);
+
+    return valid
+      ? {
+          grantID: valid.record.data.grantID,
+          storageIdentities: valid.storageIdentities,
+        }
+      : null;
+  });
+};
 
 /**
  * Final check before a signed response to a delegated request leaves the

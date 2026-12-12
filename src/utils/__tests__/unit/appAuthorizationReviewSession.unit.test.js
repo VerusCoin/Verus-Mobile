@@ -11,6 +11,9 @@ const mockScrollTo = jest.fn();
 const mockDeliverResponse = jest.fn();
 const mockCancel = jest.fn();
 const mockCopy = jest.fn();
+const mockLoadConnections = jest.fn();
+const mockLoadRelationship = jest.fn();
+const mockSignIn = jest.fn();
 let mockIdentities;
 
 jest.mock('react-native', () => ({
@@ -90,6 +93,9 @@ jest.mock('../../appAuthorization/workflow', () => ({
   approveAuthorization: (...args) => mockApprove(...args),
   deliverAuthorizationResponse: (...args) => mockDeliverResponse(...args),
   cancelAuthorization: (...args) => mockCancel(...args),
+  loadAuthorizationConnections: (...args) => mockLoadConnections(...args),
+  loadAuthorizationRelationship: (...args) => mockLoadRelationship(...args),
+  signInAuthorization: (...args) => mockSignIn(...args),
 }));
 jest.mock('../../appAuthorization/gift', () => ({
   loadAuthorizationGift: (...args) => mockLoadGift(...args),
@@ -233,6 +239,10 @@ beforeEach(() => {
     bindings: [], unavailable: new Set(), recoveryID: user.identityID,
   }));
   mockLoadReview.mockReset().mockResolvedValue(initialReview);
+  // No identity of the profile has approved this app unless a test says so.
+  mockLoadConnections.mockReset().mockResolvedValue([]);
+  mockLoadRelationship.mockReset().mockResolvedValue({relationship: null});
+  mockSignIn.mockReset().mockResolvedValue({});
   mockApprove.mockReset().mockResolvedValue({});
   mockDeliverResponse.mockReset().mockResolvedValue({});
   mockCancel
@@ -636,6 +646,21 @@ it('reveals registration-style errors at the top after every failed attempt', as
       'Not enough funds',
     );
   }
+});
+
+it('names identities in an error as the wallet knows them, leaving other addresses alone', async () => {
+  await mount();
+  mockApprove.mockRejectedValue(
+    new Error('Not enough VRSC. Send VRSC to user or RUserKeyAddress. A record on superuser is unaffected.'),
+  );
+
+  await act(async () => button('Review fees').props.onPress());
+  expect(mockScrollTo).toHaveBeenCalledTimes(1);
+  expect(
+    view.root.findByProps({accessibilityRole: 'alert'}).findByType('Text').props.children,
+  ).toBe(
+    'Not enough VRSC. Send VRSC to My identity or RUserKeyAddress. A record on superuser is unaffected.',
+  );
 });
 
 it('allows retrying an initial load failure without leaving the request', async () => {
@@ -2041,4 +2066,514 @@ it('displays the foreign storage system and selects authorities on that system f
   expect(mockApprove.mock.calls[0][1].storageBindings).toEqual([{
     storageIdentity: 'storage', storageSystemID: 'remote', revocationIdentity: 'remote-owner', recoveryIdentity: 'remote-owner',
   }]);
+});
+
+describe('a request from an app this wallet already knows', () => {
+  const user = {identityID: 'user', systemID: 'system'};
+  const connectedTo = (identityID, instance = false) => ({
+    identityID,
+    systemID: 'system',
+    instance,
+  });
+  const existingStorage = {
+    storageIdentity: 'existing-storage',
+    revocationIdentity: 'user',
+    recoveryIdentity: 'user',
+    alreadyShared: true,
+  };
+  const giftRequest = {
+    ...initialReview,
+    selectedIdentity: null,
+    hasGift: true,
+    requiresSharedStorage: true,
+    offers: [
+      {role: AppAuthorizationOfferRole.AUTHORITY, identityID: 'gift-user'},
+      {role: AppAuthorizationOfferRole.STORAGE, identityID: 'gift-storage'},
+    ],
+  };
+  const identityRow = () =>
+    view.root
+      .findAllByType('ListItem')
+      .find(item => item.props.title === 'Your identity');
+
+  describe('from an instance the identity already approved', () => {
+    beforeEach(() => {
+      mockLoadReview.mockResolvedValue({...initialReview, selectedIdentity: null});
+      mockLoadConnections.mockResolvedValue([connectedTo('user', true)]);
+      mockLoadRelationship.mockResolvedValue({relationship: 'instance'});
+    });
+
+    it('is a sign-in: no storage to choose, no fee to review, nothing to approve', async () => {
+      await mount();
+
+      expect(identityRow().props.description).toBe('My identity');
+      expect(mockLoadRelationship).toHaveBeenCalledWith('saved-job', user, expect.any(Object));
+      expect(textContent(view.root)).toContain('SIGN IN');
+      expect(textContent(view.root)).not.toContain('STEP 1 OF 3');
+      expect(textContent(view.root)).toContain(
+        'My identity already approved this app instance.',
+      );
+      expect(textContent(view.root)).toContain('No transaction is sent and there is no fee.');
+      expect(textContent(view.root)).not.toContain('If you approve, this representative');
+      // The requested channel is still shown before any key is sent.
+      expect(textContent(view.root)).toContain('Encrypted app channel');
+      expect(textContent(view.root)).toContain('Channel keys are sent when you sign in.');
+      expect(button('Review fees')).toBeUndefined();
+      expect(button('Sign in').props.disabled).toBe(false);
+
+      mockLoadReview.mockResolvedValue({
+        ...initialReview,
+        status: 'delivered',
+        selectionsLocked: true,
+        signedIn: true,
+        hasResponseDestination: true,
+      });
+      await act(async () => button('Sign in').props.onPress());
+
+      expect(mockSignIn).toHaveBeenCalledWith(
+        'saved-job',
+        {selectedIdentity: user},
+        expect.objectContaining({assertActive: expect.any(Function)}),
+        expect.any(Function),
+      );
+      expect(mockApprove).not.toHaveBeenCalled();
+      expect(mockDeliverResponse).not.toHaveBeenCalled();
+      expect(textContent(view.root)).toContain('Request completed');
+      expect(textContent(view.root)).toContain('Nothing was sent to the chain.');
+      expect(textContent(view.root)).not.toContain('This app instance is linked.');
+      expect(button('Done')).toBeDefined();
+      // Another delivery answers from the same approval again.
+      await act(async () => button('Notify app again').props.onPress());
+      expect(mockDeliverResponse).toHaveBeenCalledTimes(1);
+    });
+
+    it('offers neither approval nor sign-in while the existing approval is being verified', async () => {
+      const verification = deferred();
+      mockLoadRelationship.mockReturnValue(verification.promise);
+      await mount();
+
+      expect(identityRow().props.description).toBe('My identity');
+      expect(button('Checking approval').props.disabled).toBe(true);
+      expect(button('Review fees')).toBeUndefined();
+      expect(button('Sign in')).toBeUndefined();
+      expect(textContent(view.root)).toContain('Checking whether that covers this app instance');
+      expect(textContent(view.root)).not.toContain('If you approve, this representative');
+      expect(textContent(view.root)).not.toContain('STEP 1 OF 3');
+
+      await act(async () => verification.resolve({relationship: 'instance'}));
+      expect(button('Checking approval')).toBeUndefined();
+      expect(button('Sign in').props.disabled).toBe(false);
+    });
+
+    it('shows a requested spending key before signing in', async () => {
+      mockLoadReview.mockResolvedValue({
+        ...initialReview,
+        selectedIdentity: null,
+        appEncryption: {returnESK: true},
+      });
+      await mount();
+      expect(button('Sign in')).toBeDefined();
+      expect(textContent(view.root)).toContain('can spend funds sent to the channel address');
+    });
+
+    it('hides the storage a request requires, since the approval already names it', async () => {
+      mockLoadReview.mockResolvedValue({
+        ...initialReview,
+        selectedIdentity: null,
+        requiresSharedStorage: true,
+      });
+      mockLoadStorageSelection.mockResolvedValue({
+        recoveryID: 'user', unavailable: new Set(), bindings: [existingStorage],
+      });
+      await mount();
+
+      expect(button('Sign in').props.disabled).toBe(false);
+      expect(textContent(view.root)).not.toContain('Shared storage');
+      expect(button('Add storage')).toBeUndefined();
+      expect(view.root.findAllByType('ListItem').map(item => item.props.title))
+        .toEqual(['Your identity']);
+    });
+
+    it('copies the signed response when the request has no return address', async () => {
+      mockLoadReview.mockResolvedValue({
+        ...initialReview,
+        selectedIdentity: null,
+        hasResponseDestination: false,
+      });
+      mockSignIn.mockImplementationOnce(async (_jobId, _selection, _context, exportResponse) => {
+        exportResponse({toBuffer: () => Buffer.from('signed-in-response')});
+      });
+      await mount();
+      mockLoadReview.mockResolvedValue({
+        ...initialReview,
+        status: 'delivered',
+        selectionsLocked: true,
+        signedIn: true,
+        hasResponseDestination: false,
+      });
+      await act(async () => button('Sign in').props.onPress());
+
+      expect(mockCopy).toHaveBeenCalledWith(
+        Buffer.from('signed-in-response').toString('hex'),
+      );
+      expect(textContent(view.root)).toContain('Response copied');
+    });
+
+    it('never claims a gift, and offers it only as an alternative', async () => {
+      mockLoadReview.mockResolvedValue(giftRequest);
+      mockLoadStorageSelection.mockResolvedValue({
+        recoveryID: 'user', unavailable: new Set(), bindings: [existingStorage],
+      });
+      await mount();
+
+      expect(mockLoadGift).not.toHaveBeenCalled();
+      expect(button('Sign in').props.disabled).toBe(false);
+      expect(textContent(view.root)).toContain('Gift not needed');
+      expect(textContent(view.root)).not.toContain('Gift funds');
+      expect(button('Use the gift instead')).toBeDefined();
+    });
+
+    it('asks for an approval instead when that one is gone by the time of signing in', async () => {
+      await mount();
+      mockSignIn.mockRejectedValueOnce(
+        Object.assign(
+          new Error('This identity has no current approval that covers this request.'),
+          {code: 'AUTHORIZATION_NOT_APPROVED'},
+        ),
+      );
+      mockLoadConnections.mockResolvedValue([connectedTo('user')]);
+      mockLoadRelationship.mockResolvedValue({relationship: 'app'});
+      await act(async () => button('Sign in').props.onPress());
+      await act(async () => {});
+
+      expect(mockLoadReview).toHaveBeenCalledTimes(2);
+      expect(textContent(view.root)).toContain('no current approval that covers this request');
+      expect(button('Sign in')).toBeUndefined();
+      expect(button('Review fees').props.disabled).toBe(false);
+      expect(textContent(view.root)).toContain('New instance of a connected app');
+    });
+
+    it('becomes an approval again when the user switches to an identity without one', async () => {
+      mockIdentities.push({
+        key: 'system:second-user', identityID: 'second-user', systemID: 'system', title: 'Second',
+      });
+      await mount();
+      expect(button('Sign in')).toBeDefined();
+
+      selectIdentity('Your identity', 'second-user');
+      await act(async () => {});
+      // Nothing is known about this identity and the app: no approval to check.
+      expect(mockLoadRelationship).toHaveBeenCalledTimes(1);
+      expect(button('Sign in')).toBeUndefined();
+      expect(textContent(view.root)).toContain('If you approve, this representative');
+      expect(textContent(view.root)).toContain('STEP 1 OF 3');
+      await act(async () => button('Review fees').props.onPress());
+      expect(mockApprove.mock.calls[0][1].selectedIdentity).toEqual({
+        identityID: 'second-user', systemID: 'system',
+      });
+
+      // Switching back is a sign-in again.
+      selectIdentity('Your identity', 'user');
+      await act(async () => {});
+      expect(button('Sign in').props.disabled).toBe(false);
+    });
+  });
+
+  describe('from a new instance of an app the identity already approved', () => {
+    beforeEach(() => {
+      mockLoadReview.mockResolvedValue({
+        ...initialReview,
+        selectedIdentity: null,
+        appName: 'Notes@',
+        requiresSharedStorage: true,
+      });
+      mockLoadConnections.mockResolvedValue([connectedTo('user')]);
+      mockLoadRelationship.mockResolvedValue({relationship: 'app'});
+      mockLoadStorageSelection.mockResolvedValue({
+        recoveryID: 'user', unavailable: new Set(), bindings: [existingStorage],
+      });
+    });
+
+    it('says what the new instance gains and still reviews the fee', async () => {
+      await mount();
+
+      expect(identityRow().props.description).toBe('My identity');
+      expect(textContent(view.root)).toContain('New instance of a connected app');
+      expect(textContent(view.root)).toContain(
+        'My identity already approved Notes@, but not this instance of it.',
+      );
+      expect(textContent(view.root)).toContain('including the data already stored there');
+      expect(textContent(view.root)).toContain('can decrypt data your other instances stored');
+      expect(textContent(view.root)).toContain('Approve only one you started yourself.');
+      expect(button('Sign in')).toBeUndefined();
+      expect(textContent(view.root)).toContain('STEP 1 OF 3');
+
+      // The storage is settled: it is named, and its roles stay folded away.
+      expect(textContent(view.root)).toContain('Shared storageexisting-storage');
+      expect(textContent(view.root)).toContain('Kept from your existing connection');
+      expect(view.root.findAllByType('ListItem').map(item => item.props.title))
+        .toEqual(['Your identity']);
+      openDisclosure('Shared storage');
+      const roles = view.root.findAllByType('ListItem');
+      expect(roles.find(item => item.props.title === 'Storage identity').props.onPress)
+        .toBeUndefined();
+      expect(roles.find(item => item.props.title === 'Recovery authority').props.onPress)
+        .toEqual(expect.any(Function));
+
+      mockApprove.mockImplementation(async (_jobId, _selection, context) => {
+        await context.confirmFees(verifiedFeeReview);
+      });
+      let operation;
+      await act(async () => {
+        operation = button('Review fees').props.onPress();
+      });
+      expect(button('Approve connection').props.disabled).toBe(false);
+      expect(mockApprove.mock.calls[0][1]).toEqual({
+        selectedIdentity: user,
+        reviewedRecoveryID: 'user',
+        delegateRevision: initialReview.delegateRevision,
+        storageBindings: [existingStorage],
+      });
+      await act(async () => {
+        button('Approve connection').props.onPress();
+        await operation;
+      });
+      expect(mockSignIn).not.toHaveBeenCalled();
+    });
+
+    it('explains an earlier approval of this instance that could not be checked', async () => {
+      mockLoadConnections.mockResolvedValue([connectedTo('user', true)]);
+      mockLoadRelationship.mockResolvedValue({
+        relationship: 'app',
+        problem: 'The shared storage identity no longer has the approved control arrangement.',
+      });
+      await mount();
+
+      expect(button('Sign in')).toBeUndefined();
+      expect(button('Review fees')).toBeDefined();
+      expect(textContent(view.root)).toContain(
+        'so it needs a new one: The shared storage identity no longer has the approved control arrangement.',
+      );
+    });
+
+    it('blocks the review until the existing approval can be read', async () => {
+      mockLoadRelationship.mockRejectedValueOnce(new Error('Credentials unavailable.'));
+      await mount();
+
+      expect(textContent(view.root)).toContain('Credentials unavailable.');
+      expect(button('Review fees').props.disabled).toBe(true);
+      expect(button('Sign in')).toBeUndefined();
+
+      await refreshReview();
+      expect(button('Review fees').props.disabled).toBe(false);
+      expect(textContent(view.root)).toContain('New instance of a connected app');
+    });
+
+    it('leaves the request’s gift unclaimed and tells the workflow so', async () => {
+      mockLoadReview.mockResolvedValue(giftRequest);
+      await mount();
+
+      expect(mockLoadGift).not.toHaveBeenCalled();
+      expect(button('Review gift')).toBeUndefined();
+      expect(identityRow().props.description).toBe('My identity');
+      expect(textContent(view.root)).toContain('Gift not needed');
+      expect(textContent(view.root)).toContain('the gift stays unclaimed');
+      // The gift's storage is not the wallet's to share.
+      expect(textContent(view.root)).not.toContain('gift-storage');
+      openDisclosure('Shared storage');
+      act(() =>
+        view.root
+          .findAllByType('ListItem')
+          .find(item => item.props.title === 'Recovery authority')
+          .props.onPress(),
+      );
+      expect(
+        view.root.findByType('IdentityPicker').props.data.map(item => item.identityID),
+      ).toEqual(['user']);
+      act(() => view.root.findByType('IdentityPicker').props.cancel());
+
+      await act(async () => button('Review fees').props.onPress());
+      expect(mockApprove.mock.calls[0][1]).toEqual({
+        selectedIdentity: user,
+        reviewedRecoveryID: 'user',
+        delegateRevision: initialReview.delegateRevision,
+        storageBindings: [existingStorage],
+        ignoreGift: true,
+      });
+    });
+
+    it('sets up a new connection from the gift when asked, and can go back', async () => {
+      mockLoadReview.mockResolvedValue(giftRequest);
+      mockLoadStorageSelection.mockImplementation(async selected => ({
+        recoveryID: selected.identityID,
+        unavailable: new Set(),
+        bindings: selected.identityID === 'user' ? [existingStorage] : [],
+      }));
+      mockLoadGift.mockResolvedValue({
+        requiresPassword: false,
+        identities: [
+          {identityAddress: 'gift-user', systemId: 'system'},
+          {identityAddress: 'gift-storage', systemId: 'system'},
+        ],
+        currencies: [],
+      });
+      await mount();
+
+      await act(async () => button('Use the gift instead').props.onPress());
+      await act(async () => {});
+      expect(mockLoadGift).toHaveBeenCalledTimes(1);
+      expect(identityRow().props.description).toBe('gift-user');
+      expect(textContent(view.root)).toContain('Gift funds');
+      expect(textContent(view.root)).not.toContain('Gift not needed');
+      expect(textContent(view.root)).not.toContain('New instance of a connected app');
+      // A gifted identity has no approvals to look up.
+      expect(mockLoadRelationship).toHaveBeenCalledTimes(1);
+      await act(async () => button('Review fees').props.onPress());
+      expect(mockApprove.mock.calls[0][1]).toEqual({
+        selectedIdentity: {identityID: 'gift-user', systemID: 'system'},
+        reviewedRecoveryID: 'gift-user',
+        delegateRevision: initialReview.delegateRevision,
+        storageBindings: [{
+          storageIdentity: 'gift-storage',
+          revocationIdentity: 'gift-user',
+          recoveryIdentity: 'gift-user',
+        }],
+      });
+
+      await act(async () => button('Continue without the gift').props.onPress());
+      await act(async () => {});
+      expect(identityRow().props.description).toBe('My identity');
+      expect(textContent(view.root)).toContain('Gift not needed');
+      await act(async () => button('Review fees').props.onPress());
+      expect(mockApprove.mock.calls[1][1]).toMatchObject({
+        selectedIdentity: user,
+        storageBindings: [existingStorage],
+        ignoreGift: true,
+      });
+      // The discovered gift is not looked up again.
+      expect(mockLoadGift).toHaveBeenCalledTimes(1);
+    });
+
+    it('takes the gift up when the user picks the identity it offers', async () => {
+      mockLoadReview.mockResolvedValue(giftRequest);
+      mockLoadStorageSelection.mockImplementation(async selected => ({
+        recoveryID: selected.identityID,
+        unavailable: new Set(),
+        bindings: selected.identityID === 'user' ? [existingStorage] : [],
+      }));
+      mockLoadGift.mockResolvedValue({
+        requiresPassword: false,
+        identities: [{identityAddress: 'gift-user', systemId: 'system'}],
+        currencies: [],
+      });
+      await mount();
+      expect(mockLoadGift).not.toHaveBeenCalled();
+
+      act(() => identityRow().props.onPress());
+      const choices = view.root.findByType('IdentityPicker').props.data;
+      expect(choices.find(item => item.identityID === 'user').description)
+        .toBe('Already connected to this app');
+      expect(choices.map(item => item.identityID)).toContain('gift-user');
+      await act(async () =>
+        view.root.findByType('IdentityPicker').props.onSelect({
+          identityID: 'gift-user', systemID: 'system',
+        }),
+      );
+      await act(async () => {});
+
+      expect(mockLoadGift).toHaveBeenCalledTimes(1);
+      expect(textContent(view.root)).toContain('Gift funds');
+      expect(button('Continue without the gift')).toBeUndefined();
+    });
+  });
+
+  it('prefers the identity that approved this instance over one that only approved the app', async () => {
+    mockIdentities.push({
+      key: 'system:second-user', identityID: 'second-user', systemID: 'system', title: 'Second',
+    });
+    mockLoadReview.mockResolvedValue({...initialReview, selectedIdentity: null});
+    mockLoadConnections.mockResolvedValue([
+      connectedTo('user'),
+      connectedTo('second-user', true),
+    ]);
+    mockLoadRelationship.mockResolvedValue({relationship: 'instance'});
+    await mount();
+
+    expect(identityRow().props.description).toBe('Second');
+    expect(button('Sign in')).toBeDefined();
+  });
+
+  it('asks which identity to continue with when several are connected', async () => {
+    mockIdentities.push({
+      key: 'system:second-user', identityID: 'second-user', systemID: 'system', title: 'Second',
+    });
+    mockLoadReview.mockResolvedValue(giftRequest);
+    mockLoadConnections.mockResolvedValue([
+      connectedTo('user', true),
+      connectedTo('second-user', true),
+    ]);
+    await mount();
+
+    // Neither the gift nor an offer decides between the user's own identities.
+    expect(mockLoadGift).not.toHaveBeenCalled();
+    expect(mockLoadRelationship).not.toHaveBeenCalled();
+    act(() => button('Choose identity').props.onPress());
+    const choices = view.root.findByType('IdentityPicker').props.data;
+    expect(
+      choices
+        .filter(item => ['user', 'second-user'].includes(item.identityID))
+        .map(item => item.description),
+    ).toEqual(['Already approved this app instance', 'Already approved this app instance']);
+  });
+
+  it('keeps the identity a signed request requires, and its gift, whatever else is connected', async () => {
+    mockLoadReview.mockResolvedValue({...giftRequest, requestedUserID: 'gift-user'});
+    mockLoadConnections.mockResolvedValue([]);
+    mockLoadGift.mockResolvedValue({
+      requiresPassword: false,
+      identities: [
+        {identityAddress: 'gift-user', systemId: 'system'},
+        {identityAddress: 'gift-storage', systemId: 'system'},
+      ],
+      currencies: [],
+    });
+    await mount();
+
+    expect(mockLoadGift).toHaveBeenCalledTimes(1);
+    expect(identityRow().props.description).toBe('gift-user');
+    expect(textContent(view.root)).toContain('Gift funds');
+    expect(mockLoadRelationship).not.toHaveBeenCalled();
+  });
+
+  it('says nothing about the gift until it is known whether a connection exists', async () => {
+    const lookup = deferred();
+    mockLoadReview.mockResolvedValue(giftRequest);
+    mockLoadConnections.mockReturnValue(lookup.promise);
+    await mount();
+
+    expect(textContent(view.root)).toContain('app-id');
+    expect(textContent(view.root)).not.toContain('Gift funds');
+    expect(textContent(view.root)).not.toContain('Gift not needed');
+    expect(identityRow().props.description).toBe('Choose an identity');
+    expect(mockLoadGift).not.toHaveBeenCalled();
+
+    await act(async () => lookup.resolve([]));
+    expect(mockLoadGift).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the gift a submitted approval left unclaimed, with no way to change it', async () => {
+    mockLoadReview.mockResolvedValue({
+      ...initialReview,
+      hasGift: true,
+      giftIgnored: true,
+      selectionsLocked: true,
+    });
+    await mount();
+
+    expect(mockLoadConnections).not.toHaveBeenCalled();
+    expect(mockLoadGift).not.toHaveBeenCalled();
+    expect(textContent(view.root)).toContain('Gift not needed');
+    expect(button('Use the gift instead')).toBeUndefined();
+    expect(button('Review fees')).toBeDefined();
+  });
 });

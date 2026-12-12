@@ -29,8 +29,11 @@ const COLLECTION_VERSION = 1;
  *     (read once from the signed request; never change)
  *   giftDiscovery                         the discovered gift, until delivery
  *   selectedIdentity, storageBindings, grantID   the selection last approved
+ *   ignoreGift                            that selection leaves the gift unclaimed
  *   receipts: [{txid, systemId, expiryHeight}]   one broadcast update per system
  *   cancelled, delivered
+ *   signedIn                              delivered from an approval that already
+ *                                         existed, with no transaction of its own
  */
 
 export const grantReceipt = job =>
@@ -242,6 +245,18 @@ export const findAuthorizationJob = async (request, options) => {
     : null;
 };
 
+// A sign-in wrote nothing to the chain, and its request is only answered
+// again before the signed deadline. After that its record, and the request
+// with any gift it left unclaimed, has no further use. One sign-in per visit
+// would otherwise grow this collection without bound.
+const withoutSpentSignIns = (jobs, now = Date.now()) =>
+  Object.fromEntries(
+    Object.entries(jobs).filter(
+      ([, job]) =>
+        !(job.signedIn && job.delivered && now >= job.expiryTime * 1000),
+    ),
+  );
+
 // `updater` receives the saved job and every job of this wallet.
 const writeJob = async (id, updater, context, create = false) => {
   let saved;
@@ -276,7 +291,8 @@ const writeJob = async (id, updater, context, create = false) => {
         authorizationJobs: {
           version: COLLECTION_VERSION,
           accountHash: context.sessionScope.accountHash,
-          jobs: {...jobs, [id]: saved},
+          // A new request is the moment to drop sign-ins that are over.
+          jobs: {...(previous ? jobs : withoutSpentSignIns(jobs)), [id]: saved},
         },
       };
     },

@@ -268,7 +268,9 @@ const assertUserNotStorage = async (user, source, saved) => {
 };
 
 const giftSystemForAuthorization = job => {
-  if (!job.hasGift) return null;
+  // A gift the user is not taking stays with its donor. The approval is then
+  // planned, funded and verified exactly like a request that carried none.
+  if (!job.hasGift || job.ignoreGift) return null;
   if (!job.giftDiscovery?.scanUniverseComplete) {
     throw new Error(
       'Discover the complete gift before reviewing authorization.',
@@ -892,9 +894,12 @@ export const recordAuthorizationStorageIdentities = async (
  * revisions, and those the wallet now owns outright and should link.
  */
 export const reconcileAuthorizationGift = async (job, context, appKeyIDs) => {
-  const gift = job.giftDiscovery?.systems.find(
-    system => system.systemId === job.systemId,
-  );
+  // A gift left unclaimed changed nothing, whether or not it was discovered.
+  const gift = job.ignoreGift
+    ? undefined
+    : job.giftDiscovery?.systems.find(
+        system => system.systemId === job.systemId,
+      );
   if (!gift?.identities.length) return {confirmed: [], linked: []};
 
   const binding = giftWalletBinding(
