@@ -12,6 +12,7 @@ import {
   SEND_MODAL_FORM_STEP_FORM,
   SEND_MODAL_FORM_STEP_RESULT,
 } from '../../../../utils/constants/sendModal';
+import {STORAGE_IDENTITY_NOT_LINKABLE} from '../../../../utils/constants/services';
 import {LinkIdentityConfirmRender} from './LinkIdentityConfirm.render';
 import { useObjectSelector } from '../../../../hooks/useObjectSelector';
 import Store from '../../../../store';
@@ -60,7 +61,7 @@ export const LinkIdentityConfirm = props => {
       const {identityaddress} = verusId.identity;
       const {coinObj} = sendModal;
 
-      await linkVerusId(
+      const linked = await linkVerusId(
         identityaddress,
         verusId.fullyqualifiedname,
         coinObj.id,
@@ -68,6 +69,10 @@ export const LinkIdentityConfirm = props => {
       );
 
       assertSessionCurrent(requestContext);
+
+      // Shared app storage is left as it is. Say why instead of reporting a link.
+      if (linked === false) throw new Error(STORAGE_IDENTITY_NOT_LINKABLE);
+
       await updateVerusIdWallet(requestContext);
       assertSessionCurrent(requestContext);
       clearChainLifecycle(coinObj.id);

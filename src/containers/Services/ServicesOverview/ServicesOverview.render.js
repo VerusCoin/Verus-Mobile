@@ -13,7 +13,7 @@ export const ServicesOverviewRender = function () {
   const {disabledServices} = this.props.activeAccount;
 
   CONNECTED_SERVICES.map((service, index) => {
-    if (disabledServices[service]) {
+    if (disabledServices[service] || !this.isServiceAvailable(service)) {
       return;
     }
 

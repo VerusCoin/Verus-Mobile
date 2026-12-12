@@ -18,6 +18,18 @@ const EDITABLE_FIELDS = new Set([
 ]);
 const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 
+// GetIdentityFeeFactor charges for each 128 bytes of multimap data, each
+// content-map entry, and each primary or private address after the first.
+export const identityUpdateFeeFactor = identity => {
+  const contentUnits = identity.contentMultiMap.kvContent.size
+    ? Math.ceil((identity.contentMultiMap.getByteLength() - 1) / 128)
+    : 0;
+
+  return contentUnits + identity.contentMap.size +
+    Math.max(0, identity.primaryAddresses.length - 1) +
+    Math.max(0, (identity.privateAddresses || []).length - 1);
+};
+
 const addressWithVersion = (input, version, message) => {
   if (typeof input !== 'string') throw new Error(message);
   const address = input.trim();

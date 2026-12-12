@@ -1,10 +1,13 @@
-import VrpcProvider from "../../../../vrpc/vrpcInterface"
-import { GenericRequest } from "verus-typescript-primitives/dist/vdxf/classes";
+import {
+  authorizationRelatedSource,
+  authorizationSource,
+} from '../../../../appAuthorization/controls';
+import VrpcProvider from '../../../../vrpc/vrpcInterface';
 
 /**
  * Verifies a generic request object using the VrpcProvider context
- * @param {*} coinObj 
- * @param {GenericRequest} req 
+ * @param {*} coinObj
+ * @param {import('verus-typescript-primitives').GenericRequest} req
  * @returns {Promise<boolean>}
  */
 export const verifyGenericRequest = (coinObj, req, getIdentityResult, acceptUnsigned) => {
@@ -13,6 +16,8 @@ export const verifyGenericRequest = (coinObj, req, getIdentityResult, acceptUnsi
     getIdentityResult,
     undefined,
     undefined,
-    acceptUnsigned
-  )
+    acceptUnsigned,
+    systemID =>
+      authorizationRelatedSource(systemID, authorizationSource(coinObj.system_id)).client,
+  );
 };

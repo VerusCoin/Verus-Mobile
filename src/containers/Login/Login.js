@@ -19,6 +19,7 @@ import {
   SEND_MODAL_FORM_STEP_FORM,
   SEND_MODAL_USER_TO_AUTHENTICATE,
 } from '../../utils/constants/sendModal';
+import {consumeDiscardedPendingRequestsNotice} from '../../utils/keychain/secureStore';
 import {useSelector} from 'react-redux';
 import TallButton from '../../components/LargerButton';
 import SignedOutDropdown from '../SignedOutDropdown/SignedOutDropdown';
@@ -136,6 +137,13 @@ const Login = props => {
   const loadPendingRequestCount = useCallback(async () => {
     try {
       setPendingRequestCount(await getPendingDeeplinkRequestCount());
+
+      if (consumeDiscardedPendingRequestsNotice()) {
+        Alert.alert(
+          'Saved requests removed',
+          'Saved requests could not be restored on this device and were removed. If one contained a gift, open its original link again.',
+        );
+      }
     } catch (e) {
       console.warn('Unable to load pending deeplink request count', e);
       setPendingRequestCount(0);
