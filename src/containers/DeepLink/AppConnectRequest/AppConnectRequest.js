@@ -989,6 +989,8 @@ function AppConnectRequestContent({route, navigation}) {
   // the connection it sets up, and leaving it returns to the existing one.
   const restartSelection = optedIn => {
     chooseGift(optedIn);
+    // A failed gift check belongs to the choice that is being left.
+    setError(null);
     userEdited.current = false;
     storageEdits.current = {structure: false, fields: []};
     chooseIdentity(null);
@@ -1097,7 +1099,11 @@ function AppConnectRequestContent({route, navigation}) {
         // refresh or invalid request must not hide that it succeeded.
         after: result => {
           cancelPending.current = null;
-          setReview(result);
+          // The saved local review carries no offers; keep the names they gave.
+          setReview(previous => ({
+            ...result,
+            offers: result.offers?.length ? result.offers : previous?.offers || [],
+          }));
           chooseIdentity(result.selectedIdentity || selectedIdentity);
           setStorageBindings(result.storageBindings || []);
           setPassword('');
@@ -1240,7 +1246,7 @@ function AppConnectRequestContent({route, navigation}) {
     }
     if (errorText) {
       notices.push(<ConnectNotice key="error" tone="danger" accessibilityLiveRegion="polite">{errorText}</ConnectNotice>);
-      if (stage !== 'loading') {
+      if (stage !== 'loading' && !(stage === 'gift' && !gift)) {
         notices.push(
           <TextAction key="retry" disabled={loading} onPress={refreshProgress} style={styles.inlineAction}>
             Try again
@@ -1289,7 +1295,7 @@ function AppConnectRequestContent({route, navigation}) {
       preparing: 'Continue',
       keys: 'Set up Z recovery secret',
       resume: 'Continue',
-      gift: gift?.requiresPassword ? 'Unlock gift' : 'Review gift',
+      gift: errorText && !gift ? 'Try again' : gift?.requiresPassword ? 'Unlock gift' : 'Review gift',
       identity: 'Choose a VerusID',
       checking: 'Continue',
       signin: 'Sign in',
@@ -1506,7 +1512,7 @@ function AppConnectRequestContent({route, navigation}) {
               Continue without the gift
             </TextAction>
           )}
-          {!gift && (
+          {!gift && !errorText && (
             <SkeletonLoader accessibilityLabel="Loading the gift" style={styles.blockLine}>
               <SkeletonBlock height={20} width="60%" />
             </SkeletonLoader>

@@ -22,7 +22,12 @@ jest.mock('@react-navigation/native', () => ({
 jest.mock('react-native-reanimated', () => require('react-native-reanimated/mock'));
 jest.mock('react-native-vector-icons/MaterialCommunityIcons', () => 'Icon');
 jest.mock('lottie-react-native', () => 'LottieView');
-jest.mock('../../../../components/BottomSheetModal', () => ({visible, children}) => (visible ? children : null));
+// A sheet closing is reported through its onClosed, as the real sheet does.
+const mockClosed = [];
+jest.mock('../../../../components/BottomSheetModal', () => ({visible, children, onClosed}) => {
+  if (visible) mockClosed.push(onClosed);
+  return visible ? children : null;
+});
 jest.mock('../../../../components/AnimatedSuccessCheckmark', () => 'AnimatedSuccessCheckmark');
 jest.mock('../../../../utils/deeplink/appEncryptionSession', () => ({getAppEncryptionSessionKey: () => 'session'}));
 jest.mock('../../../../utils/deeplink/experimentalDeeplinks', () => ({
@@ -220,4 +225,32 @@ it('leaves the gift unclaimed when a connection is continued', async () => {
     pressable(view, 'Continue').props.onPress();
   });
   expect(mockApprove).toHaveBeenCalledWith('job', expect.objectContaining({ignoreGift: true}), expect.anything());
+});
+
+const plain = view => texts(view).join('').replace(/\u200b/g, '');
+
+it('keeps identity names on the request card after the request is cancelled', async () => {
+  const offer = {identityID: 'iOther', systemID: 'iSys', name: 'alice.VRSCTEST@', role: require('verus-typescript-primitives').AppAuthorizationOfferRole.AUTHORITY};
+  const review = {
+    ...baseReview(AUTHORIZATION_STATUS.REVIEW),
+    offers: [offer],
+    selectedIdentity: {identityID: 'iOther', systemID: 'iSys'},
+  };
+  mockReview = review;
+  // The saved local review of his engine carries no offers.
+  mockCancel.mockImplementation(async () => ({
+    ...review, status: AUTHORIZATION_STATUS.CANCELLED, selectionsLocked: true, offers: [],
+  }));
+  const view = await render();
+  expect(plain(view)).toContain('alice.VRSCTEST@');
+  mockReview = {...review, status: AUTHORIZATION_STATUS.CANCELLED, selectionsLocked: true, offers: []};
+  await act(async () => pressable(view, 'Cancel').props.onPress());
+  await flush();
+  await act(async () => pressable(view, 'Cancel request').props.onPress());
+  await act(async () => mockClosed[mockClosed.length - 1]());
+  await flush();
+  expect(mockCancel).toHaveBeenCalled();
+  expect(texts(view)).toContain('Request cancelled');
+  expect(plain(view)).toContain('alice.VRSCTEST@');
+  expect(plain(view)).not.toContain('iOther');
 });
