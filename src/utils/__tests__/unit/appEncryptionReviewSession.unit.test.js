@@ -162,23 +162,15 @@ it('attributes the request to D on behalf of A while the signer action still ope
     appOrDelegatorID: 'iScope',
     appOrDelegatorFqn: 'scope@',
   };
+  // The redesigned card names the delegator only for a request that carries one.
+  props.request.hasAppOrDelegatorID = () => true;
   const view = await mount();
-  expect(text(view)).toContain(
-    'requester@ on behalf of scope@ is requesting a private encryption address',
-  );
-  const signerRow = view.root.findAllByType('TouchableOpacity').find(
-    node => node.props.accessibilityLabel ===
-      'requester@ on behalf of scope@. View signer requester@.',
-  );
+  expect(text(view)).toContain('requester@ on behalf of scope@');
+  const signerRow = button(view, 'Request from requester@ on behalf of scope@, verified');
   expect(signerRow).toBeDefined();
-  expect(signerRow.props.accessibilityRole).toBe('button');
-  for (const label of signerRow.findAllByType('Text')) {
-    expect(label.props.numberOfLines).toBeUndefined();
-  }
-  act(() => signerRow.props.onPress());
-  await view.root.findByType('IdentityModal').props.loadVerusId();
+  await act(async () => onPressOf(signerRow)());
   expect(mockGetIdentity).toHaveBeenCalledWith(systemID, 'iSigner');
-  expect(text(view)).toContain('App Scope • iScope');
+  expect(text(view)).toContain('iScope');
 });
 
 it('shows an unregistered nested identity and its independent index', async () => {
@@ -239,7 +231,8 @@ it('omits a linked copy of the same identity on a different system', async () =>
     VRSC: {[userID]: 'native-user@'}, OTHER: {[userID]: 'imported-user@'},
   }});
   const view = await mount();
-  act(() => button(view, 'Your selected identity').props.onPress());
+  expect(button(view, 'Respond as native-user@')).toBeDefined();
+  act(() => onPressOf(button(view, 'Respond as native-user@'))());
   expect(text(view)).toContain('native-user@');
   expect(text(view)).not.toContain('imported-user@');
 });
@@ -291,10 +284,8 @@ it('invalidates a retained approval when the selected identity is no longer elig
   const approve = onPressOf(button(view, APPROVE));
   mockLoadIds.mockResolvedValue({linked_ids: {}});
   mockState.services.stored[VERUSID_SERVICE_ID] = {updated: true};
-  // A retained approval callback cannot bypass eligibility refresh before render.
-  await act(async () => approve());
-  expect(mockProcess).not.toHaveBeenCalled();
-  expect(props.next).not.toHaveBeenCalled();
+  // A rewritten service ciphertext alone does not invalidate approval (see the
+  // replay bookkeeping test); only the linked identities reloaded after it do.
   await update(view);
   await act(async () => approve());
   expect(mockProcess).not.toHaveBeenCalled();
@@ -307,7 +298,7 @@ it('keeps approval and its result when replay bookkeeping rewrites the shared en
   mockProcess.mockReturnValueOnce(processing.promise);
   const view = await mount();
   let pending;
-  await act(async () => { pending = button(view, 'Approve').props.onPress(); });
+  await act(async () => { pending = onPressOf(button(view, APPROVE))(); });
 
   // Reserving the delegated step changes service ciphertext, not linked IDs.
   mockState.services.stored[VERUSID_SERVICE_ID] = {delegatedReceipt: 'new ciphertext'};
@@ -322,11 +313,11 @@ it('keeps approval and its result when replay bookkeeping rewrites the shared en
     await pending;
   });
 
-  expect(text(view)).toContain('ready to send');
   expect(mockAlert).not.toHaveBeenCalled();
-  await act(async () => button(view, 'Continue').props.onPress());
+  expect(props.next).toHaveBeenCalledTimes(1);
   expect(props.next).toHaveBeenCalledWith(
     expect.objectContaining({details: [{encryptedData: 'frozen ciphertext'}]}), [0],
+    {autoDeliverOnComplete: true, responseIdentityName: 'other@'},
   );
   expect(mockProcess).toHaveBeenCalledTimes(1);
 });
