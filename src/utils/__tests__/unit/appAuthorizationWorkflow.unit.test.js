@@ -36,12 +36,18 @@ const mockLink = jest.fn();
 const mockReadScope = jest.fn();
 const mockStorageWrite = jest.fn();
 const mockStorageRead = jest.fn();
+const mockApproval = jest.fn();
 jest.mock(
   '../../../actions/actions/services/dispatchers/verusid/verusid',
   () => ({
     linkVerusId: (...args) => mockLink(...args),
   }),
 );
+// The complete grant check behind an existing approval is tested with the
+// other delegated-request checks.
+jest.mock('../../deeplink/validator/appEncryptionAuthorization', () => ({
+  findCurrentAppApproval: (...args) => mockApproval(...args),
+}));
 
 jest.mock('../../appAuthorization/plan', () => ({
   prepareAuthorizationPlan: (...args) => mockPreparePlan(...args),
@@ -184,7 +190,10 @@ const {
 } = require('../../appAuthorization/jobs');
 const {
   loadAuthorizationReview,
+  loadAuthorizationConnections,
+  loadAuthorizationRelationship,
   approveAuthorization: approveReviewedAuthorization,
+  signInAuthorization,
   reconcileAuthorizationJob,
   deliverAuthorizationResponse,
   cancelAuthorization,
@@ -246,6 +255,8 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockStatuses = {};
   mockFreshView.mockReset().mockResolvedValue(undefined);
+  // No identity holds an approval of the requesting instance by default.
+  mockApproval.mockReset().mockResolvedValue(null);
   mockSign.mockReset().mockImplementation(async (_coin, response) => response);
   mockReviewedRevisions = new Map();
   mockReadScope
@@ -1051,6 +1062,475 @@ describe('gift', () => {
     await expect(reconcileAuthorizationJob(job.id)).rejects.toThrow('final ownership');
     expect(mockRecordStorage).not.toHaveBeenCalled();
     expect((await loadAuthorizationReview(job.id)).status).toBe(STATUS.WAITING);
+  });
+
+  const discovered = job =>
+    updateAuthorizationJob(job.id, {
+      giftDiscovery: {
+        scanUniverseComplete: true,
+        systems: [{
+          systemId: user.systemID,
+          claimWif: 'DONOR-WIF',
+          identities: [{identityAddress: user.identityID}],
+        }],
+      },
+    });
+
+  it('leaves the gift unclaimed when the approval says so, through to the response', async () => {
+    const job = await begin({gift: gift()});
+    await discovered(job);
+
+    await approveAuthorization(job.id, {selectedIdentity: user, ignoreGift: true});
+    // The planner sees the choice, and the wallet pays like any other approval.
+    expect(mockPreparePlan.mock.calls[0][0]).toMatchObject({id: job.id, ignoreGift: true});
+    expect(mockEncrypt).toHaveBeenCalledTimes(1);
+    expect(mockProjectedEncrypt).not.toHaveBeenCalled();
+    expect(mockSubmit.mock.calls[0][1]).toMatchObject({sweepFunding: false, donorKeys: []});
+    expect(savedJob(job.id).ignoreGift).toBe(true);
+    expect(await loadAuthorizationReview(job.id)).toMatchObject({giftIgnored: true});
+
+    mockStatuses[GRANT_TX] = 'confirmed';
+    await reconcileAuthorizationJob(job.id);
+    expect(mockRecoverGift.mock.calls[0][0]).toMatchObject({ignoreGift: true});
+
+    await deliverAuthorizationResponse(job.id);
+    // Nothing of the gift was taken, so its identity needs no takeover check.
+    expect(mockSign.mock.calls[0][2].requireAuthorityControl).toBe(false);
+  });
+
+  it('keeps the choice only for the approval that made it', async () => {
+    const job = await begin({gift: gift()});
+    await discovered(job);
+    mockSubmit.mockRejectedValueOnce(
+      Object.assign(new Error('declined'), {code: 'AUTHORIZATION_FEES_DECLINED'}),
+    );
+    await expect(
+      approveAuthorization(job.id, {selectedIdentity: user, ignoreGift: true}),
+    ).rejects.toMatchObject({code: 'AUTHORIZATION_FEES_DECLINED'});
+    expect(savedJob(job.id).ignoreGift).toBe(true);
+
+    // The user takes the gift after all.
+    const plan = mockPreparePlan.getMockImplementation();
+    mockPreparePlan.mockImplementation(async (...args) => ({
+      ...(await plan(...args)),
+      fundingUtxos: [{txid: 'funding', outputIndex: 0, satoshis: 5}],
+    }));
+    await approveAuthorization(job.id, {selectedIdentity: user});
+    expect(mockPreparePlan.mock.calls[1][0].ignoreGift).toBe(false);
+    expect(mockSubmit.mock.calls[1][1]).toMatchObject({donorKeys: ['DONOR-WIF']});
+    expect('ignoreGift' in savedJob(job.id)).toBe(false);
+  });
+
+  it('has no gift to leave on a request without one', async () => {
+    const job = await begin();
+    await approveAuthorization(job.id, {selectedIdentity: user, ignoreGift: true});
+    expect(mockPreparePlan.mock.calls[0][0].ignoreGift).toBeUndefined();
+    expect('ignoreGift' in savedJob(job.id)).toBe(false);
+  });
+});
+
+describe('continuing a connection the profile already has', () => {
+  const second = {identityID: address(26), systemID: address(3)};
+  const storageID = address(20);
+  const remote = address(7);
+  let privateIDs;
+
+  // The approval `candidate` wrote for an instance of an app, as its
+  // credential bucket presents it once the approved revisions are resolved.
+  const approvalOf = (delegateID = address(2), appID = address(1)) => {
+    const record = new AuthorizationCredential({
+      version: AuthorizationCredential.VERSION_CURRENT,
+      flags: AuthorizationCredential.FLAGS_NONE,
+      grantID: '66'.repeat(32),
+      delegateSystemID: address(3),
+      delegateRevision: {txid: mockDelegate.txid, vout: 0},
+      delegatorRevision: {txid: mockDelegator.txid, vout: 0},
+    });
+    const entry = {
+      record,
+      identities: {appID, delegateID, delegate: mockDelegate, delegator: mockDelegator},
+    };
+    return {
+      rootSystemID: DEFAULT_VERUS_CHAINID,
+      records: [entry],
+      grants: [entry],
+      storageBindings: [],
+      unreadable: [],
+    };
+  };
+  const link = (...users) => {
+    mockData.linked_ids = {
+      VRSC: Object.fromEntries(users.map(item => [item.identityID, 'name@'])),
+    };
+  };
+
+  beforeEach(() => {
+    privateIDs = new Set([user.identityID, second.identityID]);
+    const load = mockLoadIdentity.getMockImplementation();
+    mockLoadIdentity.mockImplementation(async (source, binding) => {
+      const revision = await load(source, binding);
+      return privateIDs.has(binding.identityID)
+        ? {...revision, identity: {...revision.identity, privateaddress: 'zs-wallet'}}
+        : revision;
+    });
+  });
+
+  describe('finding it', () => {
+    it('reports the linked identities that approved this app, and which approved this instance', async () => {
+      const job = await begin();
+      link(user, second);
+      mockLoadCredentials.mockImplementation(async candidate =>
+        candidate.identityID === user.identityID
+          ? approvalOf()
+          : approvalOf(address(27)),
+      );
+
+      expect(await loadAuthorizationConnections(job.id)).toEqual([
+        {...user, instance: true},
+        {...second, instance: false},
+      ]);
+      // A lookup for display: nothing is verified, signed or written.
+      expect(mockApproval).not.toHaveBeenCalled();
+      expect(mockSign).not.toHaveBeenCalled();
+      expect(savedJob(job.id).selectedIdentity).toBeUndefined();
+    });
+
+    it('finds the same identity once when it is linked under its coin and its system', async () => {
+      const job = await begin();
+      mockData.linked_ids = {
+        VRSC: {[user.identityID]: 'user@'},
+        [address(3)]: {[user.identityID]: 'user@'},
+      };
+      mockLoadCredentials.mockResolvedValue(approvalOf());
+
+      expect(await loadAuthorizationConnections(job.id)).toEqual([{...user, instance: true}]);
+    });
+
+    it('proposes nothing for storage, another app, or an identity that cannot be read', async () => {
+      const job = await begin();
+      const storage = {identityID: address(28), systemID: address(3)};
+      const plain = {identityID: address(29), systemID: address(3)};
+      link(user, second, storage, plain);
+      mockData.storage_ids = {VRSC: {[storage.identityID]: {name: 'storage@'}}};
+      mockLoadCredentials.mockImplementation(async candidate => {
+        if (candidate.identityID === second.identityID) throw new Error('RPC unavailable');
+        return approvalOf(address(2), address(30));
+      });
+
+      expect(await loadAuthorizationConnections(job.id)).toEqual([]);
+      // Shared storage is never a user, and no approval can be encrypted to
+      // an identity without a private address.
+      expect(mockLoadCredentials.mock.calls.map(([candidate]) => candidate.identityID).sort())
+        .toEqual([user.identityID, second.identityID].sort());
+    });
+
+    it('leaves out an identity the signed request does not allow, before reading its credentials', async () => {
+      const {RecipientConstraint, CompactIAddressObject} = require('verus-typescript-primitives');
+      const job = await begin({
+        recipientConstraints: [
+          new RecipientConstraint({
+            type: RecipientConstraint.REQUIRED_ID,
+            identity: CompactIAddressObject.fromAddress(user.identityID),
+          }),
+        ],
+      });
+      link(user, second);
+      mockLoadCredentials.mockResolvedValue(approvalOf());
+
+      expect(await loadAuthorizationConnections(job.id)).toEqual([{...user, instance: true}]);
+      expect(mockLoadCredentials).toHaveBeenCalledTimes(1);
+    });
+
+    it('has nothing to propose once the request has a transaction or an outcome', async () => {
+      const job = await approved();
+      link(user);
+      mockLoadCredentials.mockClear().mockResolvedValue(approvalOf());
+
+      expect(await loadAuthorizationConnections(job.id)).toEqual([]);
+      expect(mockLoadCredentials).not.toHaveBeenCalled();
+    });
+
+    it('stops when the wallet changes instead of reporting no connection', async () => {
+      const job = await begin();
+      link(user);
+      mockLoadCredentials.mockRejectedValue(
+        Object.assign(new Error('Session changed'), {code: 'SESSION_CHANGED'}),
+      );
+      await expect(loadAuthorizationConnections(job.id)).rejects.toMatchObject({
+        code: 'SESSION_CHANGED',
+      });
+    });
+  });
+
+  describe('deciding what the selected identity still needs', () => {
+    const approval = (storage = []) => ({grantID: '66'.repeat(32), storageIdentities: storage});
+
+    it('is a sign-in when the approval of this instance verifies', async () => {
+      const job = await begin();
+      mockLoadCredentials.mockResolvedValue(approvalOf());
+      mockApproval.mockResolvedValue(approval());
+
+      expect(await loadAuthorizationRelationship(job.id, user)).toEqual({relationship: 'instance'});
+      const [request, candidate] = mockApproval.mock.calls[0];
+      expect(request.toBuffer()).toEqual(requestFromAuthorizationJob(job).toBuffer());
+      expect(candidate).toEqual(user);
+    });
+
+    it('needs a new approval when the existing one no longer verifies or lacks required storage', async () => {
+      mockLoadCredentials.mockResolvedValue(approvalOf());
+      const plain = await begin();
+      expect(await loadAuthorizationRelationship(plain.id, user)).toEqual({relationship: 'app'});
+
+      // An approval made without storage cannot answer a request that needs it.
+      const stored = await begin({requiresSharedStorage: true, requestID: address(45)});
+      mockApproval.mockResolvedValue(approval());
+      expect(await loadAuthorizationRelationship(stored.id, user)).toEqual({relationship: 'app'});
+      mockApproval.mockResolvedValue(approval([{identityID: storageID, systemID: address(3)}]));
+      expect(await loadAuthorizationRelationship(stored.id, user)).toEqual({relationship: 'instance'});
+    });
+
+    it('explains an approval that could not be checked without treating it as valid', async () => {
+      const job = await begin();
+      mockLoadCredentials.mockResolvedValue(approvalOf());
+      mockApproval.mockRejectedValue(new Error('2 stored app records could not be read.'));
+
+      expect(await loadAuthorizationRelationship(job.id, user)).toEqual({
+        relationship: 'app',
+        problem: '2 stored app records could not be read.',
+      });
+    });
+
+    it('does not verify anything for another instance of the app, or for no connection at all', async () => {
+      const job = await begin();
+      mockLoadCredentials.mockResolvedValue(approvalOf(address(27)));
+      expect(await loadAuthorizationRelationship(job.id, user)).toEqual({relationship: 'app'});
+      mockLoadCredentials.mockResolvedValue(approvalOf(address(2), address(30)));
+      expect(await loadAuthorizationRelationship(job.id, user)).toEqual({relationship: null});
+      expect(mockApproval).not.toHaveBeenCalled();
+    });
+
+    it('fails rather than guessing when the identity’s credentials cannot be read', async () => {
+      const job = await begin();
+      mockLoadCredentials.mockRejectedValue(new Error('RPC unavailable'));
+      await expect(loadAuthorizationRelationship(job.id, user)).rejects.toThrow('RPC unavailable');
+    });
+  });
+
+  describe('signing in with the approval an instance already has', () => {
+    const approval = (storage = []) => ({grantID: '66'.repeat(32), storageIdentities: storage});
+
+    it('answers without a transaction, reporting the storage of the existing approval', async () => {
+      const job = await begin();
+      mockApproval.mockResolvedValue(
+        approval([
+          {identityID: storageID, systemID: address(3)},
+          {identityID: address(22), systemID: remote},
+        ]),
+      );
+
+      expect(await signInAuthorization(job.id, {selectedIdentity: user})).toMatchObject({
+        id: job.id,
+        status: STATUS.DELIVERED,
+      });
+      // No plan, no credential, no fee, no broadcast.
+      expect(mockPreparePlan).not.toHaveBeenCalled();
+      expect(mockEncrypt).not.toHaveBeenCalled();
+      expect(mockSubmit).not.toHaveBeenCalled();
+      expect(mockTransactionStatus).not.toHaveBeenCalled();
+
+      // The reply has the shape of any successful authorization.
+      const [coin, response, context] = mockSign.mock.calls[0];
+      expect(coin).toEqual({id: 'VRSC'});
+      expect(response.signature.identityID.toIAddress()).toBe(user.identityID);
+      expect(response.details).toHaveLength(2);
+      expect(response.details[0].data.outcome).toBe(AppAuthorizationOutcome.SUCCESS);
+      expect(
+        response.details[0].data.storageIDs.map(item => [
+          item.storageID.toIAddress(),
+          item.systemID?.toIAddress(),
+        ]),
+      ).toEqual([[storageID, undefined], [address(22), remote]]);
+      expect(response.requestHash).toEqual(
+        requestFromAuthorizationJob(job).getRawDataSha256(true),
+      );
+      expect(mockDeriveChannel.mock.calls[0][0]).toMatchObject({
+        responseSignerID: user.identityID,
+        appScopeID: address(1),
+      });
+      // No transaction was submitted on time, so the deadline is not waived.
+      expect(context.grantConfirmed).toBeUndefined();
+      expect(context.requireAuthorityControl).toBe(false);
+      expect(mockDeliver).toHaveBeenCalledTimes(1);
+
+      expect(savedJob(job.id)).toMatchObject({
+        selectedIdentity: user,
+        signedIn: true,
+        delivered: true,
+      });
+      expect(savedJob(job.id).receipts).toBeUndefined();
+      expect(savedJob(job.id).grantID).toBeUndefined();
+      expect(await loadAuthorizationReview(job.id)).toMatchObject({
+        status: STATUS.DELIVERED,
+        signedIn: true,
+        selectionsLocked: true,
+      });
+    });
+
+    it('verifies the approval for the request’s own signature and the selected identity', async () => {
+      const job = await begin();
+      mockApproval.mockResolvedValue(approval());
+      await signInAuthorization(job.id, {selectedIdentity: user});
+
+      const [request, candidate] = mockApproval.mock.calls[0];
+      expect(request.toBuffer()).toEqual(requestFromAuthorizationJob(job).toBuffer());
+      expect(candidate).toEqual(user);
+      // Admission verified the signed request once, for the review.
+      expect(mockVerify).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['no approval verifies', null],
+      ['the approval lacks the storage this request requires', approval()],
+    ])('signs nothing when %s', async (_reason, found) => {
+      const job = await begin({requiresSharedStorage: true});
+      mockApproval.mockResolvedValue(found);
+
+      await expect(
+        signInAuthorization(job.id, {selectedIdentity: user}),
+      ).rejects.toMatchObject({code: 'AUTHORIZATION_NOT_APPROVED'});
+      expect(mockDeriveChannel).not.toHaveBeenCalled();
+      expect(mockSign).not.toHaveBeenCalled();
+      expect(savedJob(job.id).selectedIdentity).toBeUndefined();
+      expect((await loadAuthorizationReview(job.id)).status).toBe(STATUS.REVIEW);
+    });
+
+    it('answers only a request that has not expired', async () => {
+      const job = await begin();
+      mockApproval.mockResolvedValue(approval());
+      jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * 60 * 60 * 1000);
+
+      await expect(signInAuthorization(job.id, {selectedIdentity: user})).rejects.toThrow(
+        'expired',
+      );
+      Date.now.mockRestore();
+      expect(mockApproval).not.toHaveBeenCalled();
+      expect(mockSign).not.toHaveBeenCalled();
+    });
+
+    it('needs an identity, and refuses a request that has its own approval or was cancelled', async () => {
+      const open = await begin();
+      await expect(signInAuthorization(open.id, {})).rejects.toThrow('Select the identity');
+
+      const submitted = await approved({requestID: address(46)});
+      mockApproval.mockResolvedValue(approval());
+      await expect(
+        signInAuthorization(submitted.id, {selectedIdentity: user}),
+      ).rejects.toThrow('approval of its own');
+
+      await cancelAuthorization(open.id);
+      await expect(
+        signInAuthorization(open.id, {selectedIdentity: user}),
+      ).rejects.toThrow('cancelled');
+      expect(mockSign).not.toHaveBeenCalled();
+    });
+
+    it('hands a response with no return address to the manual export', async () => {
+      const job = await begin();
+      mockApproval.mockResolvedValue(approval());
+      const exported = jest.fn();
+
+      await signInAuthorization(job.id, {selectedIdentity: user}, undefined, exported);
+      expect(exported).toHaveBeenCalledWith(mockSign.mock.calls[0][1]);
+      expect(mockDeliver).not.toHaveBeenCalled();
+      expect(savedJob(job.id)).toMatchObject({signedIn: true, delivered: true});
+    });
+
+    it('stays unanswered when delivery fails, and can be tried again', async () => {
+      const job = await begin();
+      mockApproval.mockResolvedValue(approval());
+      mockDeliver.mockRejectedValueOnce(new Error('Failed to send the response'));
+
+      await expect(
+        signInAuthorization(job.id, {selectedIdentity: user}),
+      ).rejects.toThrow('Failed to send');
+      expect(savedJob(job.id).delivered).toBeUndefined();
+      expect((await loadAuthorizationReview(job.id)).status).toBe(STATUS.REVIEW);
+
+      await signInAuthorization(job.id, {selectedIdentity: user});
+      expect(savedJob(job.id).delivered).toBe(true);
+      expect(mockSign).toHaveBeenCalledTimes(2);
+    });
+
+    it('checks the approval again for every later delivery, with the identity that signed in', async () => {
+      const job = await begin();
+      mockApproval.mockResolvedValue(approval());
+      await signInAuthorization(job.id, {selectedIdentity: user});
+
+      // "Notify app again" answers from the approval as it stands now.
+      await deliverAuthorizationResponse(job.id);
+      await signInAuthorization(job.id, {selectedIdentity: second});
+      expect(mockApproval).toHaveBeenCalledTimes(3);
+      expect(mockApproval.mock.calls.map(call => call[1])).toEqual([user, user, user]);
+      expect(mockSign).toHaveBeenCalledTimes(3);
+
+      // The instance was removed in Connected apps since.
+      mockApproval.mockResolvedValue(null);
+      await expect(deliverAuthorizationResponse(job.id)).rejects.toMatchObject({
+        code: 'AUTHORIZATION_NOT_APPROVED',
+      });
+      expect(mockSign).toHaveBeenCalledTimes(3);
+      expect((await loadAuthorizationReview(job.id)).status).toBe(STATUS.DELIVERED);
+    });
+
+    it('leaves a gift unclaimed and drops what an abandoned approval had saved', async () => {
+      const {SpendableKeyDetails} = require('verus-typescript-primitives');
+      const job = await begin({
+        gift: new SpendableKeyDetails({
+          data: Buffer.alloc(32, 19),
+          seedFormat: SpendableKeyDetails.SEED_FORMAT_BIP39,
+          encryptionFormat: SpendableKeyDetails.ENCRYPTION_FORMAT_NONE,
+        }),
+      });
+      await updateAuthorizationJob(job.id, {
+        giftDiscovery: {
+          scanUniverseComplete: true,
+          systems: [{systemId: user.systemID, claimWif: 'DONOR-WIF', identities: []}],
+        },
+      });
+      // An approval was reviewed but never sent.
+      mockSubmit.mockRejectedValueOnce(
+        Object.assign(new Error('declined'), {code: 'AUTHORIZATION_FEES_DECLINED'}),
+      );
+      await expect(
+        approveAuthorization(job.id, {
+          selectedIdentity: user,
+          ignoreGift: true,
+          storageBindings: [{
+            storageIdentity: storageID,
+            revocationIdentity: second.identityID,
+            recoveryIdentity: second.identityID,
+          }],
+        }),
+      ).rejects.toMatchObject({code: 'AUTHORIZATION_FEES_DECLINED'});
+      expect(savedJob(job.id)).toMatchObject({
+        ignoreGift: true,
+        grantID: expect.any(String),
+        storageBindings: [expect.objectContaining({storageID})],
+      });
+
+      mockApproval.mockResolvedValue(approval());
+      await signInAuthorization(job.id, {selectedIdentity: user});
+
+      expect(mockRecoverGift).not.toHaveBeenCalled();
+      expect(mockRecordStorage).not.toHaveBeenCalled();
+      expect(Object.keys(savedJob(job.id)).sort()).toEqual([
+        'accountHash', 'appId', 'appSystemId', 'createdAt', 'delegateId',
+        'delivered', 'expiryTime', 'hasGift', 'id', 'network', 'requestHex',
+        'revision', 'selectedIdentity', 'signedIn', 'systemId',
+      ]);
+      expect(savedJob(job.id).selectedIdentity).toEqual(user);
+      expect(JSON.stringify(savedJob(job.id))).not.toContain('DONOR-WIF');
+    });
   });
 });
 

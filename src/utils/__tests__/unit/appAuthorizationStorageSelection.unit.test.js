@@ -5,7 +5,14 @@ const {
   nameAndParentAddrToIAddr,
 } = require('verus-typescript-primitives');
 const {
+  AppAuthorizationOfferRole,
+} = require('verus-typescript-primitives');
+const {
+  getAuthorizationConnection,
+  getAuthorizationSelectionDefaults,
   getExistingAuthorizationStorageBindings,
+  getUsableAuthorizationOffers,
+  usesAuthorizationGift,
 } = require('../../appAuthorization/reviewSelections');
 
 const systemID = nameAndParentAddrToIAddr('VRSC');
@@ -183,4 +190,151 @@ test('distinguishes identical storage addresses on different systems and reused 
   expect(selected(view)).toEqual([]);
   expect(getExistingAuthorizationStorageBindings(view, appID, systemID, foreign).map(binding => [binding.storageID, binding.storageSystemID]))
     .toEqual([[id('same'), systemID], [id('same'), foreign]]);
+});
+
+describe('continuing a connection an identity already has', () => {
+  const job = marker => ({
+    appId: appID,
+    appSystemId: systemID,
+    systemId: systemID,
+    delegateId: id(`instance-${marker}`),
+  });
+
+  test('tells an approved instance from another instance of the same app, and from another app', () => {
+    const view = merge(connection('1'), connection('2', ['foreign'], id('other-app')));
+
+    expect(getAuthorizationConnection(view, job('1'))).toBe('instance');
+    // The app is approved, but through a different delegate.
+    expect(getAuthorizationConnection(view, job('3'))).toBe('app');
+    // The delegate of another app's grant does not make this app approved.
+    expect(
+      getAuthorizationConnection(view, {...job('2'), appId: id('third-app')}),
+    ).toBeNull();
+    expect(getAuthorizationConnection(connection('2', [], id('other-app')), job('2'))).toBeNull();
+    expect(getAuthorizationConnection(null, job('1'))).toBeNull();
+  });
+
+  test('matches the app and the delegate on their own systems', () => {
+    const view = connection('1');
+    const foreign = id('foreign');
+
+    // The same app address under another delegator system is another app.
+    expect(
+      getAuthorizationConnection(view, {...job('1'), appSystemId: foreign}),
+    ).toBeNull();
+    // The same delegate address on another signing system is another instance.
+    view.grants[0].record.data.delegatorSystemID = systemID;
+    view.grants[0].record.data.delegateSystemID = foreign;
+    expect(getAuthorizationConnection(view, job('1'))).toBe('app');
+  });
+
+  test('ignores an approval whose identities could not be recovered from the chain', () => {
+    const view = connection('1');
+    delete view.grants[0].identities;
+    view.grants[0].identityError = 'Identity history unavailable';
+
+    expect(getAuthorizationConnection(view, job('1'))).toBeNull();
+  });
+});
+
+describe('proposing who answers a request', () => {
+  const review = (changes = {}) => ({
+    appId: appID,
+    delegateId: id('delegate'),
+    systemId: systemID,
+    offers: [],
+    ...changes,
+  });
+  const linked = name => ({identityID: id(name), systemID});
+  const connected = (name, instance = false) => ({...linked(name), instance});
+  const chosen = (...args) => getAuthorizationSelectionDefaults(...args).user;
+  const gifted = {
+    hasGift: true,
+    offers: [
+      {role: AppAuthorizationOfferRole.AUTHORITY, identityID: id('gift-user')},
+      {role: AppAuthorizationOfferRole.STORAGE, identityID: id('gift-storage')},
+    ],
+  };
+
+  test('continues the one existing connection ahead of offered and gifted identities', () => {
+    const identities = [linked('mine'), linked('other')];
+
+    expect(chosen(review(gifted), null, identities, [connected('mine')], false))
+      .toEqual(linked('mine'));
+    // Without a connection the request's own proposal stands, as before.
+    expect(chosen(review(gifted), null, identities, [], true))
+      .toEqual(linked('gift-user'));
+    expect(chosen(review(gifted), null, identities)).toEqual(linked('gift-user'));
+  });
+
+  test('prefers the identity that approved this very instance', () => {
+    const connections = [connected('app-only'), connected('signed-in', true)];
+
+    expect(chosen(review(), null, [], connections)).toEqual(linked('signed-in'));
+  });
+
+  test('leaves several equally connected identities to the user instead of falling back to an offer', () => {
+    const connections = [connected('one'), connected('two')];
+
+    expect(chosen(review(gifted), null, [linked('one'), linked('two')], connections, false))
+      .toBeNull();
+    expect(
+      chosen(review(), null, [], [connected('one', true), connected('two', true)]),
+    ).toBeNull();
+  });
+
+  test('keeps the identity the signed request requires', () => {
+    expect(
+      chosen(review({requestedUserID: id('required')}), null, [], [connected('mine', true)]),
+    ).toEqual(linked('required'));
+  });
+
+  test('never proposes a connection on another system or one that is offered as storage', () => {
+    const elsewhere = {identityID: id('mine'), systemID: id('other-system')};
+    const storageOffer = review({
+      offers: [{role: AppAuthorizationOfferRole.STORAGE, identityID: id('mine')}],
+    });
+
+    expect(chosen(review(), null, [], [elsewhere])).toBeNull();
+    expect(chosen(storageOffer, null, [], [connected('mine')])).toBeNull();
+  });
+
+  test('an unclaimed gift offers nothing, while offers the wallet already holds stay usable', () => {
+    const held = {...linked('gift-storage'), isStorage: true};
+    const defaults = getAuthorizationSelectionDefaults(
+      review(gifted), null, [linked('mine')], [connected('mine')], false,
+    );
+    expect(defaults).toMatchObject({user: linked('mine'), storageID: null});
+
+    expect(getUsableAuthorizationOffers(review(gifted), [linked('mine')], false)).toEqual([]);
+    expect(getUsableAuthorizationOffers(review(gifted), [held], false)).toEqual([
+      gifted.offers[1],
+    ]);
+    // A claimed gift, or a request without one, keeps every signed offer.
+    expect(getUsableAuthorizationOffers(review(gifted), [], true)).toEqual(gifted.offers);
+    expect(
+      getUsableAuthorizationOffers(review({offers: gifted.offers}), [], false),
+    ).toEqual(gifted.offers);
+  });
+
+  test('does not propose a discovered gift identity while the gift is left unclaimed', () => {
+    const gift = {identities: [{identityAddress: id('gift-user'), systemId: systemID}]};
+
+    expect(chosen(review({hasGift: true}), gift, [], [], true)).toEqual(linked('gift-user'));
+    expect(chosen(review({hasGift: true}), gift, [], [], false)).toBeNull();
+  });
+
+  test('a gift takes part unless the chosen identity continues a connection', () => {
+    const connections = [connected('mine')];
+
+    expect(usesAuthorizationGift(false, true, [], null)).toBe(false);
+    // Nothing chosen yet: an existing connection will be proposed first.
+    expect(usesAuthorizationGift(true, false, connections, null)).toBe(false);
+    expect(usesAuthorizationGift(true, false, [], null)).toBe(true);
+    expect(usesAuthorizationGift(true, false, connections, linked('mine'))).toBe(false);
+    expect(usesAuthorizationGift(true, false, connections, linked('gift-user'))).toBe(true);
+    // The user can still ask for it, and an unfinished lookup assumes nothing.
+    expect(usesAuthorizationGift(true, true, connections, linked('mine'))).toBe(true);
+    expect(usesAuthorizationGift(true, false, null, linked('mine'))).toBe(true);
+  });
 });

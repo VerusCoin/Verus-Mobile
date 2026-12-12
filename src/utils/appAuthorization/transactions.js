@@ -1,3 +1,4 @@
+import BigNumber from 'bignumber.js';
 import {ContentMultiMap} from 'verus-typescript-primitives';
 import {ECPair, Transaction, networks} from '@bitgo/utxo-lib';
 import {normalizeIdentityKeyID} from 'verusid-ts-client';
@@ -36,8 +37,13 @@ import {
 } from './jobs';
 import {rpcResult} from './identityState';
 import {authorizationFee, prepareAuthorizationGiftFunding} from './funding';
+import {satsToCoins} from '../math';
 
 export const AUTHORIZATION_MIN_CONFIRMATIONS = 1;
+
+// All the SDK's builders say when the node declines to fund an update. The
+// node's own reason, usually insufficient funds, does not come back with it.
+const FUNDING_FAILURE = /fund raw transaction/i;
 
 /** Share exact, verified fees with the review screen without exposing raw plans. */
 export const confirmAuthorizationFees = async (
@@ -383,6 +389,8 @@ export const submitAuthorizationUpdate = async (
       : null;
 
     let changeAddress = giftFunding?.changeAddress;
+    // Why the wallet's own funds cannot pay, in amounts the user can act on.
+    let describeShortfall;
     if (!giftFunding) {
       // An update has one change output. Pick one payer with sufficient funds
       // of its own, so a fee never moves another address's remaining balance.
@@ -417,35 +425,65 @@ export const submitAuthorizationUpdate = async (
         }
         if (balance >= estimatedFee) break;
       }
-      if (!changeAddress) {
-        throw new Error('No single address has funds for this update.');
-      }
+
+      // One address pays the whole fee. Name the amounts and where funds can
+      // be sent: the identity being updated, or the wallet's own address.
+      const ticker = coin.display_ticker || coin.id;
+      const coins = atomic => satsToCoins(BigNumber(atomic)).toString();
+      describeShortfall = () => {
+        const held = !largestBalance
+          ? `It needs about ${coins(estimatedFee)} ${ticker} at one address, and none of the eligible addresses holds any.`
+          : largestBalance < estimatedFee
+          ? `It needs about ${coins(estimatedFee)} ${ticker} at one address, and the most any eligible address holds is ${coins(largestBalance)} ${ticker} (${changeAddress}).`
+          : `The network asked for more than the ${coins(largestBalance)} ${ticker} held at ${changeAddress}.`;
+
+        return Object.assign(
+          new Error(
+            `Not enough ${ticker} to pay the network fee for this update. ${held} Funds held by your other identities and addresses cannot pay this fee. Send ${ticker} to ${[
+              ...addresses,
+            ].join(' or ')}, wait for it to confirm, then review the fee again.`,
+          ),
+          {code: 'AUTHORIZATION_FEE_UNFUNDED'},
+        );
+      };
+      if (!changeAddress) throw describeShortfall();
     }
 
-    const built = options.updates
-      ? await VrpcProvider.getVerusIdInterface(
-          systemID,
-        ).createUpdateIdentitiesTransaction(updates, changeAddress, utxos, {
-          chainIAddr: systemID,
-          parseVdxfObjects: true,
-          isTestnet: !!coin.testnet,
-          useAllFundingInputs: options.sweepFunding === true,
-          ...(giftFunding
-            ? {
-                currencyTransferOutputs: giftFunding.currencyTransferOutputs,
-                nativeFee: giftFunding.nativeFee,
-              }
-            : {}),
-        })
-      : await createUpdateIdentityTxWithUtxos({
-          systemId: systemID,
-          identity: updates[0].identity,
-          changeAaddr: changeAddress,
-          rawIdTx: updates[0].rawIdentityTransaction,
-          idHeight: updates[0].identityTransactionHeight,
-          utxos,
-          isTestnet: !!coin.testnet,
-        });
+    let built;
+    try {
+      built = options.updates
+        ? await VrpcProvider.getVerusIdInterface(
+            systemID,
+          ).createUpdateIdentitiesTransaction(updates, changeAddress, utxos, {
+            chainIAddr: systemID,
+            parseVdxfObjects: true,
+            isTestnet: !!coin.testnet,
+            useAllFundingInputs: options.sweepFunding === true,
+            ...(giftFunding
+              ? {
+                  currencyTransferOutputs: giftFunding.currencyTransferOutputs,
+                  nativeFee: giftFunding.nativeFee,
+                }
+              : {}),
+          })
+        : await createUpdateIdentityTxWithUtxos({
+            systemId: systemID,
+            identity: updates[0].identity,
+            changeAaddr: changeAddress,
+            rawIdTx: updates[0].rawIdentityTransaction,
+            idHeight: updates[0].identityTransactionHeight,
+            utxos,
+            isTestnet: !!coin.testnet,
+          });
+    } catch (error) {
+      // The builder reports only that the node could not fund the update.
+      // That is a shortfall whenever the payer it tried holds less than the
+      // estimate; any other failure keeps its own message.
+      if (describeShortfall && FUNDING_FAILURE.test(error?.message || '')) {
+        throw describeShortfall();
+      }
+      throw error;
+    }
 
     // The verified SDK receipt distinguishes monetary inputs from the
     // zero-valued definitions that sign for the identities being updated.

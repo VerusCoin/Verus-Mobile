@@ -796,3 +796,66 @@ describe('access removal without a saved job', () => {
     expect(mockWrites).not.toHaveBeenCalled();
   });
 });
+
+describe('a fee the wallet cannot pay', () => {
+  const approval = {
+    ...user,
+    updates: [{identityID: 'user'}, {identityID: 'storage'}],
+    // Opens the user's own key, whose address may pay.
+    signingIdentities: [user],
+    signingKeyIDs: [storageKeyID],
+  };
+  const unfunded = () =>
+    mockCreateBatch.mockRejectedValue(new Error("Couldn't fund raw transaction"));
+
+  test('says how much is needed, what is held and where to send funds', async () => {
+    // The removal reserve of a gifted identity: less than this update costs.
+    mockSpendable.mockResolvedValue([{...walletInput, satoshis: 3500}]);
+    unfunded();
+
+    const failure = await submitAuthorizationIdentityUpdate('job', approval).catch(error => error);
+    expect(failure.code).toBe('AUTHORIZATION_FEE_UNFUNDED');
+    expect(failure.message).toContain('Not enough VRSC to pay the network fee');
+    expect(failure.message).toContain('needs about 0.0001 VRSC at one address');
+    expect(failure.message).toContain(`holds is 0.000035 VRSC (${userKey.getAddress()})`);
+    expect(failure.message).toContain(
+      'Funds held by your other identities and addresses cannot pay this fee.',
+    );
+    expect(failure.message).toContain(`Send VRSC to ${user.identityID} or `);
+    expect(failure.message).not.toContain('raw transaction');
+    expect(mockConfirmFees).not.toHaveBeenCalled();
+    expect(mockSign).not.toHaveBeenCalled();
+    expect(mockJob.receipts).toBeUndefined();
+  });
+
+  test('stops before building anything when no eligible address holds funds', async () => {
+    mockSpendable.mockResolvedValue([]);
+    await expect(submitAuthorizationIdentityUpdate('job', approval)).rejects.toThrow(
+      'none of the eligible addresses holds any',
+    );
+    expect(mockCreateBatch).not.toHaveBeenCalled();
+  });
+
+  test('reports the node asking for more than an estimate that looked covered', async () => {
+    unfunded();
+    await expect(submitAuthorizationIdentityUpdate('job', approval)).rejects.toThrow(
+      `The network asked for more than the 0.0002 VRSC held at ${userKey.getAddress()}.`,
+    );
+  });
+
+  test('keeps any other builder failure, and a gift’s own funding errors, as they are', async () => {
+    mockCreateBatch.mockRejectedValue(new Error('An identity changed after review.'));
+    await expect(submitAuthorizationIdentityUpdate('job', approval)).rejects.toThrow(
+      'An identity changed after review.',
+    );
+
+    unfunded();
+    await expect(submitAuthorizationIdentityUpdate('job', {
+      ...approval,
+      donorKeys: [authorityKey.toWIF()],
+      fundingUtxos: [donorInput],
+      giftFunding: {userIdentityID: 'user', storageIdentities: []},
+      sweepFunding: true,
+    })).rejects.toThrow("Couldn't fund raw transaction");
+  });
+});

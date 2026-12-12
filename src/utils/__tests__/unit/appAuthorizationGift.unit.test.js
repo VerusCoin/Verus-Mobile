@@ -661,6 +661,55 @@ test('an existing shared S with the correct app keys needs only the U grant upda
   expect(plan.giftIdentityIDs).toEqual([]);
 });
 
+test('a gift left unclaimed is planned like a request without one, discovered or not', async () => {
+  const f = authorizationFixture();
+  // The wallet already owns everything this selection names.
+  for (const [identityID, current] of f.original) {
+    f.original.set(identityID, {
+      ...current,
+      identity: {
+        ...current.identity,
+        primaryaddresses:
+          identityID === f.ids[1]
+            ? [userAddress, address(appKeyID)]
+            : [userAddress],
+        revocationauthority: f.ids[0],
+        recoveryauthority: f.ids[0],
+      },
+    });
+  }
+  const plan = () =>
+    prepareAuthorizationPlan(mockJob, f.selection, f.delegate, mockContext);
+
+  mockJob.ignoreGift = true;
+  const ignored = await plan();
+  // No takeover of the discovered identities, and no donor funding.
+  expect(ignored.updates.map(update => update.identityID)).toEqual([f.ids[0]]);
+  expect(ignored.giftIdentityIDs).toEqual([]);
+  expect(ignored.fundingUtxos).toBeUndefined();
+  expect(ignored.giftFunding).toBeUndefined();
+  expect(JSON.stringify(ignored)).not.toContain('SECRET-WIF');
+
+  // The gift never needs unlocking to be left alone.
+  delete mockJob.giftDiscovery;
+  await expect(plan()).resolves.toMatchObject({giftIdentityIDs: []});
+  delete mockJob.ignoreGift;
+  await expect(plan()).rejects.toThrow('Discover the complete gift');
+});
+
+test('gift reconciliation has nothing to verify for a gift left unclaimed', async () => {
+  authorizationFixture();
+  mockJob.ignoreGift = true;
+  mockLoadIdentity.mockClear();
+  mockIndependent.mockClear();
+
+  await expect(
+    reconcileAuthorizationGift(mockJob, mockContext, [appKeyID]),
+  ).resolves.toEqual({confirmed: [], linked: []});
+  expect(mockLoadIdentity).not.toHaveBeenCalled();
+  expect(mockIndependent).not.toHaveBeenCalled();
+});
+
 test('enforces a saved app storage selection in the transaction planner and uses current authority defaults', async () => {
   const f = authorizationFixture();
   const {
