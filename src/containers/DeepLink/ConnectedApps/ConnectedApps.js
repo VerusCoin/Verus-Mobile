@@ -296,7 +296,7 @@ function ConnectedAppsContent({navigation}) {
     // Redesign: approved words; the confirmed action is his, unchanged.
     setConfirm({
       title: `Disconnect ${instance.title}?`,
-      message: `It can no longer send requests as ${app.title}${users.length < instance.users.length ? ` for ${users.map(user => user.title).join(', ')}` : ''}. ${app.storage.length ? ' It can still save to the shared storage until you remove that access.' : ''} Other installs stay connected.`,
+      message: `It can no longer send requests as ${app.title}${users.length < instance.users.length ? ` for ${users.map(user => user.title).join(', ')}` : ''}.${app.storage.length ? ' It can still save to the shared storage until you remove that access.' : ''} Other installs stay connected.`,
       users,
       perUser: users.length > 1 ? user => removeInstance(app, instance, [user]) : null,
       perUserVerb: 'Disconnect',

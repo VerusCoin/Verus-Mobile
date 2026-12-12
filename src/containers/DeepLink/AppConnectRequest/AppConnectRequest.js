@@ -1914,7 +1914,6 @@ function AppConnectRequestContent({route, navigation}) {
                   key={field}
                   label={label}
                   value={value || 'Choose a VerusID'}
-                  monospace={field === 'storageIdentity' && !!value}
                   disabled={disabled}
                   onPress={() => openStoragePicker(field, index)}
                 />
