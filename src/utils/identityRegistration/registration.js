@@ -24,6 +24,7 @@ import {
   removeRegistrationJob,
 } from '../../actions/actions/services/dispatchers/verusid/registration';
 import {linkVerusId} from '../../actions/actions/services/dispatchers/verusid/verusid';
+import {STORAGE_IDENTITY_NOT_LINKABLE} from '../constants/services';
 import {requestPrivKey} from '../auth/authBox';
 import {randomBytes} from '../crypto/randomBytes';
 import VrpcProvider from '../vrpc/vrpcInterface';
@@ -1178,7 +1179,9 @@ export const linkRegisteredIdentity = async (jobId, requestContext) => {
       refreshActiveChainLifecycles,
     } = require('../../actions/actions/intervals/dispatchers/lifecycleManager');
 
-    await guarded(context, () => linkVerusId(job.identityAddress, job.reservation.fullName, job.chainTicker, context));
+    const linked = await guarded(context, () => linkVerusId(job.identityAddress, job.reservation.fullName, job.chainTicker, context));
+    // Shared app storage is left as it is. Keep the receipt and say why.
+    if (linked === false) throw new Error(STORAGE_IDENTITY_NOT_LINKABLE);
     await guarded(context, () => publishRegistrationState(context));
 
     const state = store.getState();

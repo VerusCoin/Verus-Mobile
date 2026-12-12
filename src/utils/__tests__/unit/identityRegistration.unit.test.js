@@ -1487,6 +1487,22 @@ test('wallet refresh failure leaves linking retryable without signing or paying 
   expect(mockSend).toHaveBeenCalledTimes(2);
 });
 
+test('a registered identity that became shared app storage is not reported as linked', async () => {
+  const context = createRegistrationContext();
+  const review = await registeredReview(context);
+  // The storage gate leaves the saved identities unchanged and reports false.
+  mockLink.mockResolvedValueOnce(false);
+
+  await expect(linkRegisteredIdentity(review.jobId, context)).rejects.toThrow(
+    /shared app storage.*Connected Apps.*Add to wallet/,
+  );
+  // The receipt is kept, and nothing is refreshed for a link that was not made.
+  expect(mockJobs[review.jobId]).toMatchObject({status: 'registered', linked: false});
+  expect(mockRemoveJob).not.toHaveBeenCalled();
+  expect(mockPublishState).not.toHaveBeenCalled();
+  expect(mockRefreshLifecycles).not.toHaveBeenCalled();
+});
+
 test.each(['link', 'publish'])('an account switch during explicit %s cannot refresh another account wallet', async step => {
   const context = createRegistrationContext();
   const review = await registeredReview(context);

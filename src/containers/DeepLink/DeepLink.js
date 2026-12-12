@@ -41,6 +41,10 @@ import {
   VERUSPAY_BURN_OWN_ADDRESS_DISPLAY,
 } from '../../utils/deeplink/verusPayBurnChangePrice';
 import {assertRequestNetworkMatchesAccount} from '../../utils/deeplink/requestAccounts';
+import {hasAppAuthorizationRequest} from 'verusid-ts-client';
+import {createAuthorizationJob, findAuthorizationJob} from '../../utils/appAuthorization/jobs';
+import {findPreparedDelegatedResponse} from '../../utils/appAuthorization/delegatedOperations';
+import {getAppEncryptionSessionKey} from '../../utils/deeplink/appEncryptionSession';
 
 const DeepLink = (props) => {
   const deeplinkId = useSelector((state) => state.deeplink.id)
@@ -112,21 +116,43 @@ const DeepLink = (props) => {
   const processGenericRequest = async (operation) => {
     const request = new primitives.GenericRequest();
     request.fromBuffer(Buffer.from(deeplinkData, 'hex'));
+    const isAuthorization = hasAppAuthorizationRequest(request);
+
+    assertExperimentalGenericRequestAllowed(request, store.getState());
 
     if (signedIn) {
       assertRequestNetworkMatchesAccount(activeAccount, request.isTestnet());
     }
 
-    // An explicit app scope always requires proof of control by the active profile.
+    // The authorization handshake verifies the delegate before choosing a user ID.
+    // In particular, a nested gift may provide the user's first identity.
+    if (isAuthorization && signedIn) {
+      const existing = await findAuthorizationJob(request, {assertActive: operation.assertActive});
+      operation.assertActive();
+
+      if (existing) {
+        props.navigation.replace('AppAuthorizationRequestInfo', {jobId: existing.id});
+        return;
+      }
+
+      await validateGenericRequest(request, {assertActive: operation.assertActive});
+      operation.assertActive();
+      const job = await createAuthorizationJob(request, {
+        assertActive: operation.assertActive,
+      });
+      operation.assertActive();
+      props.navigation.replace('AppAuthorizationRequestInfo', {jobId: job.id});
+      return;
+    }
+
+    // Other explicit app scopes require an active wallet profile.
     const requiresAppScopeCheck = request.isSigned() && request.hasAppOrDelegatorID();
     const requiresUploadSession = request.details.some(detail =>
       detail.getIAddressKey() === primitives.IDENTITY_UPDATE_REQUEST_VDXF_KEY.vdxfid &&
       detail.data.signDataMap?.size > 0,
     );
     
-    assertExperimentalGenericRequestAllowed(request, store.getState());
-
-    if ((requiresAppScopeCheck || requiresUploadSession) && !signedIn) {
+    if ((isAuthorization || requiresAppScopeCheck || requiresUploadSession) && !signedIn) {
       authSource.current = source;
       setWaitingForSignin(true);
 
@@ -147,15 +173,43 @@ const DeepLink = (props) => {
         return;
       }
 
+      const network = request.isTestnet() ? 'testnet' : 'mainnet';
       createAlert(
         "Cannot continue",
-        `No ${request.isTestnet() ? 'testnet' : 'mainnet'} profiles found, cannot continue this request.`,
+        isAuthorization
+          ? `Create a ${network} profile first, then reopen this link from the app that sent it.`
+          : `No ${network} profiles found, cannot continue this request.`,
       );
       cancel();
       return;
     }
 
-    await validateGenericRequest(request);
+    if (signedIn && requiresAppScopeCheck && !isAuthorization) {
+      const sessionKey = getAppEncryptionSessionKey(store.getState());
+      const assertResumeCurrent = () => {
+        operation.assertActive();
+        if (sessionKey !== getAppEncryptionSessionKey(store.getState())) {
+          throw Object.assign(new Error('The wallet changed while restoring this response.'), {code: 'SESSION_CHANGED'});
+        }
+        assertExperimentalGenericRequestAllowed(request, store.getState());
+      };
+      const prepared = await findPreparedDelegatedResponse(request, {assertActive: assertResumeCurrent});
+      assertResumeCurrent();
+
+      if (prepared) {
+        // A completed logical operation resumes delivery with its recorded user
+        // and exact signed bytes. It never revisits detail handlers or execution
+        // approval, even when its original request has since expired.
+        props.navigation.navigate('GenericRequestComplete', {
+          requestBufferString: deeplinkData,
+          responseBufferString: prepared.response.toBuffer().toString('hex'),
+          appEncryptionSessionKey: sessionKey,
+        });
+        return;
+      }
+    }
+
+    await validateGenericRequest(request, {assertActive: operation.assertActive});
 
     showScreen(operation, GENERIC_REQUEST, {
       deeplinkData
@@ -401,7 +455,7 @@ const DeepLink = (props) => {
           break;
       }
     } catch (e) {
-      if (!operation.isActive()) return;
+      if (!operation.isActive() || e.code === 'SESSION_CHANGED') return;
       console.error(e)
 
       createAlert('Error', e.message);

@@ -50,51 +50,21 @@ import {
   publishRegistrationJobs,
 } from '../../../../../actions/actions/services/dispatchers/verusid/registration';
 import Colors from '../../../../../globals/colors';
+import {useGuardedAction} from '../../../../../hooks/useGuardedAction';
 
 const FOUNDATION_REFERRAL = 'Verus Coin Foundation@';
 
-// A ref closes the double-tap window before React renders a disabled button.
+const describeRegistrationError = e => ({
+  message: (e.message || 'Unable to complete this step. Your saved registration is preserved.')
+    .replace(/\bi[1-9A-HJ-NP-Za-km-z]{20,40}\b/g, address => identityLabel(address)),
+});
+
 const useRegistrationAction = () => {
   const context = useMemo(() => createRegistrationContext(), []);
-  const mounted = useRef(true);
-  const running = useRef(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-
-  useEffect(() => {
-    mounted.current = true;
-
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
-  const run = useCallback(async (operation, onSuccess) => {
-    if (running.current) return;
-
-    running.current = true;
-    setBusy(true);
-    setError(null);
-
-    try {
-      const result = await operation(context);
-      if (mounted.current && onSuccess) onSuccess(result);
-    } catch (e) {
-      if (mounted.current && e.code !== 'SESSION_CHANGED') {
-        // A new object makes every failure visible, even when a fast retry
-        // returns the same message before the cleared state renders.
-        setError({
-          message: (e.message || 'Unable to complete this step. Your saved registration is preserved.')
-            .replace(/\bi[1-9A-HJ-NP-Za-km-z]{20,40}\b/g, address => identityLabel(address)),
-        });
-      }
-    } finally {
-      running.current = false;
-      if (mounted.current) setBusy(false);
-    }
-  }, [context]);
-
-  return {context, busy, error, run, running};
+  return {
+    context,
+    ...useGuardedAction(context, {describeError: describeRegistrationError}),
+  };
 };
 
 const confirmRegistrationDeletion = (record, remove, close) => {

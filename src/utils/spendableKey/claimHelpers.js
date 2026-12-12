@@ -2,6 +2,7 @@ import BigNumber from 'bignumber.js';
 import {
   DEST_ID,
   DEST_PKH,
+  IDENTITY_FLAG_TOKENIZED_CONTROL,
   TransferDestination,
   fromBase58Check,
 } from 'verus-typescript-primitives';
@@ -58,6 +59,35 @@ export const getIdentityPrimaryAddresses = identity => {
     identity?.primaryaddresses || identity?.primaryAddresses || [];
 
   return Array.isArray(primaryAddresses) ? primaryAddresses : [];
+};
+
+// Changing the primary key cannot transfer the separate control token. Both
+// RPC discovery records and decoded identity definitions expose the same flags.
+export const giftIdentityControlError = identity =>
+  Number(identity.flags) & IDENTITY_FLAG_TOKENIZED_CONTROL.toNumber()
+    ? 'An identity with a control token cannot be given or claimed as a gift.'
+    : null;
+
+export const assertGiftIdentitySupported = identity => {
+  const reason = giftIdentityControlError(identity);
+  if (reason) throw new Error(reason);
+};
+
+// Gifts pay their transaction fee in the native currency. A reserve balance
+// missing from the recipient and change outputs must never become a fee.
+export const checkGiftFundingFees = (validation, systemId, maxFeeSats, operation) => {
+  if (!validation.valid) throw new Error(validation.message);
+
+  for (const [currencyId, value] of Object.entries(validation.fees || {})) {
+    if (currencyId !== systemId && !BigNumber(value).isZero()) {
+      throw new Error(`Unexpected non-native funding fee in ${currencyId}.`);
+    }
+  }
+
+  const fee = BigNumber(validation.fees?.[systemId] ?? 0);
+  if (!fee.isInteger() || fee.isNegative() || fee.gt(maxFeeSats)) {
+    throw new Error(`Fee exceeds maximum ${operation} fee.`);
+  }
 };
 
 export const toTransferDestination = address => {

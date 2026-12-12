@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useRef, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {Keyboard, Pressable, View} from 'react-native';
 import {Text, TextInput} from 'react-native-paper';
 import {useSelector} from 'react-redux';
@@ -18,6 +18,7 @@ import {MAX_IDENTITY_PRIMARY_ADDRESSES} from '../../../../../utils/identityManag
 import {recipientFromQr} from '../../../../../utils/identityManagement/recipient';
 import {unlinkUpdatedIdentity} from '../../../../../utils/identityManagement/unlinkAfterUpdate';
 import {useIdentityManagement} from './IdentityManagementContext';
+import {useGuardedAction} from '../../../../../hooks/useGuardedAction';
 import {
   RegistrationPage as Page,
   ActionButton,
@@ -35,49 +36,9 @@ import {
 
 const useAction = () => {
   const {context} = useIdentityManagement();
-  const mounted = useRef(true);
-  const running = useRef(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-
-  useEffect(() => {
-    mounted.current = true;
-
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
-  // Only the mounted flow in the originating session may receive a result.
-  const run = useCallback(async (operation, onSuccess) => {
-    const isCurrent = () => sessionScopeIsCurrent(store.getState(), context.sessionScope);
-    if (running.current || !isCurrent()) return;
-
-    running.current = true;
-    setBusy(true);
-    setError(null);
-
-    let result;
-    let succeeded = false;
-
-    try {
-      result = await operation(context);
-      succeeded = true;
-    } catch (failure) {
-      if (mounted.current && isCurrent() && failure.code !== 'SESSION_CHANGED')
-        setError({
-          code: failure.code,
-          message: failure.message || 'Unable to complete this step. Please try again.',
-        });
-    } finally {
-      running.current = false;
-      if (mounted.current) setBusy(false);
-    }
-
-    if (succeeded && mounted.current && isCurrent()) onSuccess?.(result);
-  }, [context]);
-
-  return {busy, error, run, running, setError};
+  return useGuardedAction(context, {
+    isCurrent: () => sessionScopeIsCurrent(store.getState(), context.sessionScope),
+  });
 };
 
 const Input = props => (

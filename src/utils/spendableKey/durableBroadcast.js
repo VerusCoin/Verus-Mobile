@@ -14,6 +14,14 @@ import {
   getIdentityUpdateLockContext,
 } from '../identityUpdate/verifiedSubmission';
 import {REQUEST_TIMEOUT_MS} from '../../../env/index';
+import {
+  deriveRawTransactionId,
+  getErrorMessage,
+  findSignedTransaction,
+  broadcastSignedTransaction,
+} from '../vrpc/signedTransaction';
+
+export {deriveRawTransactionId};
 
 export const BROADCAST_STATUS_PREPARED = 'prepared';
 export const BROADCAST_STATUS_SUBMITTED = 'submitted';
@@ -136,26 +144,6 @@ export const resolveIdentityUpdateLockContext = async (context, receipt) => {
   }
 
   return {chainId: receipt.systemId, nextBlockHeight: block.height};
-};
-
-const getErrorMessage = error => {
-  if (error?.error?.message) return error.error.message;
-
-  if (error?.result?.message) return error.result.message;
-
-  if (error?.message) return error.message;
-
-  return String(error || 'Transaction broadcast failed.');
-};
-
-export const deriveRawTransactionId = rawTx => {
-  if (typeof rawTx !== 'string' || rawTx.length === 0) {
-    throw new Error(
-      'Cannot derive a transaction ID without a signed transaction.',
-    );
-  }
-
-  return Transaction.fromHex(rawTx, networks.verus).getId();
 };
 
 const getPersistableInput = input => ({
@@ -323,28 +311,6 @@ export const loadMatchingPendingBroadcast = async (
   return saved;
 };
 
-const withRequestTimeout = (request, timeoutMs, operation) => {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    throw new Error('Transaction request timeout must be a positive number.');
-  }
-
-  let timeoutId;
-  const timeoutPromise = new Promise((resolve, reject) => {
-    timeoutId = setTimeout(() => {
-      const error = new Error(`${operation} timed out after ${timeoutMs}ms.`);
-
-      error.timedOut = true;
-      reject(error);
-    }, timeoutMs);
-  });
-
-  return Promise.race([Promise.resolve(request), timeoutPromise]).finally(
-    () => {
-      clearTimeout(timeoutId);
-    },
-  );
-};
-
 const replaceTransaction = (pendingBroadcast, index, transaction) => ({
   ...pendingBroadcast,
   updatedAt: Date.now(),
@@ -444,6 +410,8 @@ export const broadcastPendingTransactions = async ({
   persistPendingBroadcast,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
   beforeSend,
+  beforeBroadcast,
+  assertCanBroadcast,
   assertCurrent,
   identityContext,
   resumeSavedTransactions = false,
@@ -490,28 +458,20 @@ export const broadcastPendingTransactions = async ({
       continue;
     }
 
-    let response;
     let broadcastError = null;
 
     // An interrupted send may already have succeeded. Reconcile the retained
     // exact transaction before considering another submission of those bytes.
     if (transaction.broadcastAttempted || resumeSavedTransactions) {
       try {
-        const found = await withRequestTimeout(
+        const found = await findSignedTransaction(
+          transaction,
           getTransaction(transaction.systemId, transaction.txid, 0),
           requestTimeoutMs,
-          'Transaction lookup',
+          assertCurrent,
         );
 
-        if (assertCurrent) assertCurrent();
-
-        const hex =
-          typeof found?.result === 'string' ? found.result : found?.result?.hex;
-
-        if (
-          hex === transaction.rawTx &&
-          deriveRawTransactionId(hex) === transaction.txid
-        ) {
+        if (found) {
           transaction = {
             ...transaction,
             status: BROADCAST_STATUS_SUBMITTED,
@@ -529,11 +489,6 @@ export const broadcastPendingTransactions = async ({
 
           continue;
         }
-
-        if (found?.error?.code !== -5)
-          throw new Error(
-            'The network could not confirm whether the saved transaction was submitted.',
-          );
       } catch (error) {
         error.pendingBroadcast = currentBroadcast;
         error.results = results;
@@ -543,58 +498,52 @@ export const broadcastPendingTransactions = async ({
       }
     }
 
-    // Recheck the reviewed transaction immediately before marking the attempt.
-    if (beforeSend) await beforeSend(transaction, currentBroadcast);
-
-    await validatePendingTransaction(
-      transaction,
-      identityContext,
-      true,
-      resumeSavedTransactions,
-    );
+    const beforeAttempt = transaction;
 
     transaction = {...transaction, broadcastAttempted: true};
     currentBroadcast = replaceTransaction(currentBroadcast, index, transaction);
     await persistPendingBroadcast(currentBroadcast);
 
-    // Persistence may involve authentication. Validate again after it returns.
-    if (beforeSend) await beforeSend(transaction, currentBroadcast);
+    try {
+      // Persistence may involve authentication, so the reviewed transaction is
+      // rechecked once, after it returns and immediately before the handoff.
+      if (beforeSend) await beforeSend(transaction, currentBroadcast);
 
-    await validatePendingTransaction(
-      transaction,
-      identityContext,
-      true,
-      resumeSavedTransactions,
-    );
+      await validatePendingTransaction(
+        transaction,
+        identityContext,
+        true,
+        resumeSavedTransactions,
+      );
 
-    if (assertCurrent) assertCurrent();
+      if (beforeBroadcast) await beforeBroadcast();
+      if (assertCurrent) assertCurrent();
+      assertCanBroadcast?.();
+    } catch (refusal) {
+      // A check refused the transaction before any bytes were handed over.
+      // Withdraw the marker saved above, so a transaction that never left the
+      // device is not recorded as attempted. A marker from an earlier attempt
+      // stays. If this save fails the marker stays too, which only costs a
+      // lookup before the next attempt.
+      if (beforeAttempt.broadcastAttempted !== true) {
+        try {
+          await persistPendingBroadcast(
+            replaceTransaction(currentBroadcast, index, beforeAttempt),
+          );
+        } catch (_) {}
+      }
+
+      throw refusal;
+    }
 
     // The RPC call hands off the bytes; only a matching reply acknowledges them.
     try {
-      response = await withRequestTimeout(
+      await broadcastSignedTransaction(
+        transaction,
         sendRawTransaction(transaction.systemId, transaction.rawTx),
         requestTimeoutMs,
-        'Transaction broadcast',
+        assertCurrent,
       );
-
-      if (assertCurrent) assertCurrent();
-
-      if (response?.error != null) {
-        broadcastError = new Error(getErrorMessage(response));
-      } else if (
-        typeof response?.result !== 'string' ||
-        response.result.length === 0
-      ) {
-        broadcastError = new Error(
-          'Transaction broadcast returned no transaction ID.',
-        );
-      } else if (
-        response.result.toLowerCase() !== transaction.txid.toLowerCase()
-      ) {
-        broadcastError = new Error(
-          'Transaction broadcast returned an unexpected transaction ID.',
-        );
-      }
     } catch (error) {
       broadcastError =
         error instanceof Error ? error : new Error(getErrorMessage(error));
