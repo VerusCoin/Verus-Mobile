@@ -936,7 +936,15 @@ function AppConnectRequestContent({route, navigation}) {
           copyToClipboard(response.toBuffer().toString('hex'));
           setResponseCopied(true);
         }),
-      {activity: 'signin'},
+      {
+        activity: 'signin',
+        // Redesign: show the delivered sign-in at once. A failed read after
+        // delivery must not offer Sign in again with another identity.
+        after: result => {
+          setReview(previous => ({...previous, ...result, signedIn: true, selectionsLocked: true}));
+          chooseIdentity(selectedIdentity);
+        },
+      },
     );
   // Nothing of a response is saved. Each delivery, including a retry, signs
   // it again.
@@ -1307,7 +1315,9 @@ function AppConnectRequestContent({route, navigation}) {
         )}
         {canCancel && (
           <AppButton
-            disabled={activity === 'cancelling'}
+            // Redesign: a cancel would queue behind a sign-in that sends the
+            // answer, so it waits until the sign-in has finished.
+            disabled={activity === 'cancelling' || (busy && activity === 'signin')}
             height={56}
             onPress={cancel}
             style={showPrimary ? styles.secondaryAction : undefined}
@@ -1489,7 +1499,9 @@ function AppConnectRequestContent({route, navigation}) {
           <Text style={[theme.typography.bodyMd, styles.blockLine, {color: theme.colors.textSecondary}]}>
             The gift can pay for this connection.
           </Text>
-          {giftChosen && !selectionsLocked && connections?.length > 0 && (
+          {/* Redesign: also after an identity choice took the gift up, so a
+              password prompt never hides the way back to the connection. */}
+          {!selectionsLocked && connections?.length > 0 && (
             <TextAction disabled={loading} onPress={leaveGift} style={styles.inlineAction}>
               Continue without the gift
             </TextAction>
