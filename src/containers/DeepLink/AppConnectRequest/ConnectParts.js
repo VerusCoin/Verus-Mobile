@@ -219,14 +219,17 @@ export const StatusSheetLink = props => (
 );
 
 // "How connecting works": what the wallet does, in order.
-export const HowConnectingSheet = ({visible, onClose, install, app, user, withStorage}) => {
+// A sign-in answers from an approval the VerusID already holds: no fee.
+export const HowConnectingSheet = ({visible, onClose, install, app, user, withStorage, signIn}) => {
   const theme = useOnboardingTheme();
   const steps = [
     `${install} asks to send you requests as ${app}.`,
-    user
+    signIn
+      ? `${user} already approved this install. The wallet answers from it with no transaction and no fee.`
+      : user
       ? `The wallet saves the connection on ${user}. This costs the network fee.`
       : 'The wallet saves the connection on your VerusID. This costs the network fee.',
-    ...(withStorage ? ['The wallet sets up the shared storage.'] : []),
+    ...(withStorage && !signIn ? ['The wallet sets up the shared storage.'] : []),
     'You approve each later request. To stop, disconnect it in Services, under Connected apps.',
   ];
   return (

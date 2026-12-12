@@ -7,6 +7,9 @@ let mockReview;
 const mockApprove = jest.fn();
 const mockDeliver = jest.fn();
 const mockCancel = jest.fn();
+const mockSignIn = jest.fn();
+const mockConnections = jest.fn(async () => []);
+const mockRelationship = jest.fn(async () => ({relationship: null}));
 
 jest.mock('react-redux', () =>
   require('../../../../tests/helpers/mockReactRedux')({useSelector: selector => selector(mockState)}));
@@ -42,9 +45,13 @@ jest.mock('../../../../utils/appAuthorization/workflow', () => ({
   approveAuthorization: (...args) => mockApprove(...args),
   deliverAuthorizationResponse: (...args) => mockDeliver(...args),
   cancelAuthorization: (...args) => mockCancel(...args),
+  loadAuthorizationConnections: (...args) => mockConnections(...args),
+  loadAuthorizationRelationship: (...args) => mockRelationship(...args),
+  signInAuthorization: (...args) => mockSignIn(...args),
 }));
 jest.mock('../../../../utils/appAuthorization/gift', () => ({loadAuthorizationGift: jest.fn(async () => ({identities: [], currencies: []}))}));
 jest.mock('../../../../utils/appAuthorization/reviewSelections', () => ({
+  ...jest.requireActual('../../../../utils/appAuthorization/reviewSelections'),
   getAuthorizationSelectionDefaults: () => ({user: null, revocationIDs: [], recoveryIDs: []}),
 }));
 jest.mock('../../../../utils/appAuthorization/plan', () => ({
@@ -113,6 +120,8 @@ const render = async () => {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockConnections.mockImplementation(async () => []);
+  mockRelationship.mockImplementation(async () => ({relationship: null}));
   mockState = {
     authentication: {activeAccount: {accountHash: 'profile', keys: {VRSCTEST: {dlight_private: {}}}}, signedIn: true},
     channelStore_verusid: {authorizationJobs: {}},
@@ -157,4 +166,58 @@ it.each([
   const view = await render();
   expect(texts(view)).toEqual(expect.arrayContaining([title, action]));
   expect(view.root.findAllByType(SlideToConfirm)).toHaveLength(0);
+});
+
+const pressable = (view, label) =>
+  view.root.findAll(node => node.props?.children === label && typeof node.props.onPress === 'function')[0];
+
+it('checks an existing connection, then signs in with no fee review', async () => {
+  mockReview = baseReview(AUTHORIZATION_STATUS.REVIEW);
+  mockConnections.mockImplementation(async () => [{identityID: 'iUser', systemID: 'iSys', instance: true}]);
+  let approveInstance;
+  mockRelationship.mockImplementation(() => new Promise(resolve => {
+    approveInstance = () => resolve({relationship: 'instance'});
+  }));
+  mockSignIn.mockImplementation(async () => ({...baseReview(AUTHORIZATION_STATUS.DELIVERED), signedIn: true}));
+  const view = await render();
+
+  expect(texts(view)).toEqual(expect.arrayContaining([' is connected to this app. Checking whether it approved this install…']));
+  const checking = view.root.findAll(node => node.props?.children === 'Continue' && 'disabled' in node.props)[0];
+  expect(checking.props.disabled).toBe(true);
+  expect(mockRelationship).toHaveBeenCalledWith('job', {identityID: 'iUser', systemID: 'iSys'}, expect.anything());
+
+  await act(async () => approveInstance());
+  await flush();
+  expect(texts(view)).toEqual(expect.arrayContaining([' already approved this install. Signing in sends no transaction and has no fee.']));
+  expect(texts(view)).not.toContain('Continue');
+
+  mockReview = {...baseReview(AUTHORIZATION_STATUS.DELIVERED), signedIn: true};
+  await act(async () => {
+    await pressable(view, 'Sign in').props.onPress();
+  });
+  await flush();
+  expect(mockSignIn).toHaveBeenCalledWith('job', {selectedIdentity: {identityID: 'iUser', systemID: 'iSys'}}, expect.anything(), expect.any(Function));
+  expect(mockApprove).not.toHaveBeenCalled();
+  expect(view.root.findAllByType(SlideToConfirm)).toHaveLength(0);
+  expect(texts(view)).toEqual(expect.arrayContaining(['Signed in']));
+});
+
+it('leaves the gift unclaimed when a connection is continued', async () => {
+  const {loadAuthorizationGift} = require('../../../../utils/appAuthorization/gift');
+  mockReview = {...baseReview(AUTHORIZATION_STATUS.REVIEW), hasGift: true};
+  mockConnections.mockImplementation(async () => [{identityID: 'iUser', systemID: 'iSys', instance: false}]);
+  mockRelationship.mockImplementation(async () => ({relationship: 'app'}));
+  mockApprove.mockImplementation(() => new Promise(() => {}));
+  const view = await render();
+
+  expect(loadAuthorizationGift).not.toHaveBeenCalled();
+  expect(texts(view)).toEqual(expect.arrayContaining([
+    'You already have a connection to this app, so the gift stays unclaimed.',
+    'Use the gift instead',
+    'New install of a connected app',
+  ]));
+  await act(async () => {
+    pressable(view, 'Continue').props.onPress();
+  });
+  expect(mockApprove).toHaveBeenCalledWith('job', expect.objectContaining({ignoreGift: true}), expect.anything());
 });

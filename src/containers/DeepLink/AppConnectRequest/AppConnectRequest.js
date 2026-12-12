@@ -50,10 +50,17 @@ import {
   approveAuthorization,
   cancelAuthorization,
   deliverAuthorizationResponse,
+  loadAuthorizationConnections,
+  loadAuthorizationRelationship,
   loadAuthorizationReview,
+  signInAuthorization,
 } from '../../../utils/appAuthorization/workflow';
 import {loadAuthorizationGift} from '../../../utils/appAuthorization/gift';
-import {getAuthorizationSelectionDefaults} from '../../../utils/appAuthorization/reviewSelections';
+import {
+  getAuthorizationSelectionDefaults,
+  getUsableAuthorizationOffers,
+  usesAuthorizationGift,
+} from '../../../utils/appAuthorization/reviewSelections';
 import {assertStorageIdentityEmpty, loadAuthorizationIdentitySelection} from '../../../utils/appAuthorization/plan';
 import {
   DeepLinkReviewScrollView,
@@ -91,11 +98,24 @@ const {REVIEW, WAITING, CONFIRMED, DELIVERED, CANCELLED, EXPIRED} =
   AUTHORIZATION_STATUS;
 
 // A request under review passes through these stages before its fee review.
-const OPEN_STAGES = new Set(['keys', 'resume', 'gift', 'identity', 'choose']);
+// An identity that already approved this app instance signs in instead: that
+// reply needs no transaction, so it has no fee review to reach.
+const OPEN_STAGES = new Set([
+  'keys',
+  'resume',
+  'gift',
+  'identity',
+  'choose',
+  'checking',
+  'signin',
+]);
 const RESULT_STAGES = new Set([WAITING, CONFIRMED, DELIVERED, CANCELLED, EXPIRED]);
 
 const SUBMISSION_EXPIRED =
   'The connection expired before it confirmed. Check the fee again to send it.';
+
+const sameIdentity = (left, right) =>
+  left?.identityID === right?.identityID && left?.systemID === right?.systemID;
 
 const networkName = systemID => {
   try {
@@ -192,20 +212,33 @@ function AppConnectRequestContent({route, navigation}) {
   const [gift, setGift] = useState(null);
   const [password, setPassword] = useState('');
   const [refresh, setRefresh] = useState(0);
+  // The profile's identities that already approved this app, once looked up.
+  const [connections, setConnections] = useState(null);
+  // The user asked for the request's gift although a connection exists.
+  const [giftChosen, setGiftChosen] = useState(false);
   const identities = useAuthorizationIdentities(context, refresh, true, loading);
+
+  // A load in progress decides from the latest choices, before they render.
+  const chosen = useRef(null);
+  const giftOptIn = useRef(false);
+  const chooseIdentity = identity => {
+    chosen.current = identity;
+    setSelectedIdentity(identity);
+  };
+  const chooseGift = optedIn => {
+    giftOptIn.current = optedIn;
+    setGiftChosen(optedIn);
+  };
 
   const reload = async (operationContext = context) => {
     const next = await loadAuthorizationReview(jobId, operationContext);
     assertAuthorizationContext(operationContext);
     const locked = next.status !== REVIEW || next.selectionsLocked;
     setExistingStorage(null);
-    setSelectedIdentity(previous => {
-      if (locked || (!previous && next.selectedIdentity)) {
-        userEdited.current = true;
-        return next.selectedIdentity;
-      }
-      return previous;
-    });
+    if (locked || (!chosen.current && next.selectedIdentity)) {
+      userEdited.current = true;
+      chooseIdentity(next.selectedIdentity);
+    }
     setStorageBindings(previous => {
       if (!next.requiresSharedStorage && !locked) {
         return next.offers?.some(offer => offer.role === AppAuthorizationOfferRole.STORAGE)
@@ -236,9 +269,22 @@ function AppConnectRequestContent({route, navigation}) {
     if (review?.status === WAITING && next.status === REVIEW && !locked) {
       setError({message: SUBMISSION_EXPIRED});
     }
-    if (next.hasGift && !locked) {
-      // Publish the verified review before the slower inventory scan. The
-      // operation remains busy, so approval waits for complete gift discovery.
+    // Publish the verified review before the slower lookups below. The
+    // operation remains busy, so nothing is approved from a partial picture.
+    // A connection this profile already has with the app is continued before
+    // a new one is proposed. A request that can no longer change has no choice.
+    const found = locked
+      ? []
+      : await loadAuthorizationConnections(jobId, operationContext);
+    assertAuthorizationContext(operationContext);
+    setConnections(found);
+    if (
+      next.hasGift &&
+      !locked &&
+      usesAuthorizationGift(true, giftOptIn.current, found, chosen.current)
+    ) {
+      // A gift is only discovered when it takes part. Approval then waits for
+      // its complete inventory.
       const inventory = await loadAuthorizationGift(
         jobId,
         {},
@@ -273,10 +319,12 @@ function AppConnectRequestContent({route, navigation}) {
         if (failure.code === 'AUTHORIZATION_FEES_DECLINED') return;
         if (
           failure.code === 'AUTHORIZATION_DELEGATE_CHANGED' ||
+          failure.code === 'AUTHORIZATION_NOT_APPROVED' ||
           (failure.submitted && failure.code !== 'SESSION_CHANGED')
         ) {
-          // Show the delegate's new authority before another approval, or
-          // the stage of a transaction whose delivery is unknown.
+          // Show the delegate's new authority before another approval, the
+          // approval this instance now needs, or the stage of a transaction
+          // whose delivery is unknown.
           try {
             await reload(operationContext);
           } catch (refreshFailure) {
@@ -310,10 +358,12 @@ function AppConnectRequestContent({route, navigation}) {
     storageEdits.current = {structure: false, fields: []};
     observedStatus.current = null;
     setReview(null);
-    setSelectedIdentity(null);
+    chooseIdentity(null);
     setStorageBindings([]);
     setExistingStorage(null);
     setStorageBalanceCheck(null);
+    setConnections(null);
+    chooseGift(false);
     setGift(null);
     setPassword('');
     setFeeReview(null);
@@ -381,9 +431,22 @@ function AppConnectRequestContent({route, navigation}) {
   const optionalStorageOffered = !requiresSharedStorage &&
     review?.offers?.some(offer => offer.role === AppAuthorizationOfferRole.STORAGE);
   const usingSharedStorage = requiresSharedStorage || (optionalStorageOffered && storageBindings.length > 0);
+  // The selected identity already approved this app, as far as the lookup of
+  // this profile's identities found. Its exact relationship is verified below.
+  const connectionOf = identity =>
+    (connections || []).find(item => sameIdentity(item, identity));
+  const connected = !!selectedIdentity && !!connectionOf(selectedIdentity);
+  // A gift sets up a new connection. It is left unclaimed while an existing
+  // one is continued, and undecided until that lookup has finished. A request
+  // that can no longer change keeps the choice saved with it.
+  const lookingForConnections = !selectionsLocked && connections == null && loading;
+  const giftRequested = selectionsLocked
+    ? !!review?.hasGift && !review.giftIgnored
+    : !lookingForConnections &&
+      usesAuthorizationGift(review?.hasGift, giftChosen, connections, selectedIdentity);
   const giftIdentities = useMemo(() => new Map(
-    (gift?.identities || []).map(item => [`${item.systemId}:${item.identityAddress}`, item]),
-  ), [gift]);
+    (giftRequested ? gift?.identities || [] : []).map(item => [`${item.systemId}:${item.identityAddress}`, item]),
+  ), [gift, giftRequested]);
   const giftedUser =
     giftIdentities.has(`${selectedIdentity?.systemID}:${selectedIdentity?.identityID}`);
   const selectionLookupRequired = !!selectedIdentity && !selectionsLocked && !needsShieldedSetup;
@@ -392,8 +455,15 @@ function AppConnectRequestContent({route, navigation}) {
     existingStorage?.context === context &&
     existingStorage?.withStorage === storageLookupRequired &&
     existingStorage?.giftedUser === giftedUser &&
+    existingStorage?.connected === connected &&
     existingStorage?.identityID === selectedIdentity?.identityID &&
     existingStorage?.systemID === selectedIdentity?.systemID;
+  // 'instance': this identity already approved this very app instance, so the
+  // request is a sign-in. 'app': it approved the app, and approving adds this
+  // instance to that connection. Otherwise the request sets up a new one.
+  const relationship = existingStorageCurrent ? existingStorage.relationship : undefined;
+  const signingIn = relationship === 'instance';
+  const addingInstance = relationship === 'app';
   const selectionLookupPending = selectionLookupRequired && !existingStorageCurrent;
   const storageLookupPending = storageLookupRequired && !existingStorageCurrent;
   const storageLookupFailed =
@@ -461,17 +531,25 @@ function AppConnectRequestContent({route, navigation}) {
       storageEdits.current = {structure: false, fields: []};
     }
 
-    const selection = {context, ...selectedIdentity, withStorage: storageLookupRequired, giftedUser};
+    const selection = {context, ...selectedIdentity, withStorage: storageLookupRequired, giftedUser, connected};
 
     loadAuthorizationIdentitySelection(selectedIdentity, review.appId, context, {
       appSystemID: review.appSystemId || review.systemId,
       withStorage: storageLookupRequired,
       giftedUser,
     })
-      .then(({bindings, unavailable, recoveryID, revoked}) => {
+      .then(async found => ({
+        ...found,
+        // Only an identity that already approved this app can hold an
+        // approval to continue. Whether it covers this instance is verified.
+        ...(connected && !giftedUser && !found.revoked
+          ? await loadAuthorizationRelationship(jobId, selectedIdentity, context)
+          : {}),
+      }))
+      .then(({bindings, unavailable, recoveryID, revoked, relationship: approved, problem}) => {
         assertAuthorizationContext(context);
         if (!active) return;
-        setExistingStorage({...selection, bindings, unavailable, recoveryID, revoked});
+        setExistingStorage({...selection, bindings, unavailable, recoveryID, revoked, relationship: approved, problem});
         if (bindings.length) {
           storageEdits.current = {
             structure: true,
@@ -500,14 +578,25 @@ function AppConnectRequestContent({route, navigation}) {
     return () => {
       active = false;
     };
-  }, [context, selectedIdentity, review?.appId, review?.appSystemId, selectionLookupPending, storageLookupRequired, giftedUser, loading]);
+  }, [context, jobId, selectedIdentity, review?.appId, review?.appSystemId, selectionLookupPending, storageLookupRequired, giftedUser, connected, loading]);
+  // Asking for the gift proposes the connection it sets up, as if none existed.
   const defaults = useMemo(
-    () => review && getAuthorizationSelectionDefaults(review, gift, identities),
-    [review, gift, identities],
+    () =>
+      review &&
+      getAuthorizationSelectionDefaults(
+        review,
+        gift,
+        identities,
+        giftChosen ? [] : connections || [],
+        giftRequested,
+      ),
+    [review, gift, identities, connections, giftChosen, giftRequested],
   );
 
   useEffect(() => {
-    if (!defaults || selectionsLocked || selectionContext.current !== context)
+    // Wait for the connection lookup: an identity that already approved this
+    // app is proposed before anything the request offers.
+    if (!defaults || selectionsLocked || selectionContext.current !== context || connections == null)
       return;
 
     const selectedIsStorage = identities.some(
@@ -519,7 +608,7 @@ function AppConnectRequestContent({route, navigation}) {
     const user = userEdited.current
       ? selectedIdentity
       : defaults.user || (selectedIsStorage ? null : selectedIdentity);
-    setSelectedIdentity(user);
+    chooseIdentity(user);
     setStorageBindings(previous => {
       if (!requiresSharedStorage && (!optionalStorageOffered || !previous.length)) return previous;
 
@@ -587,6 +676,7 @@ function AppConnectRequestContent({route, navigation}) {
     unavailableStorage,
     storageIDsLocked,
     identities,
+    connections,
     requiresSharedStorage,
     optionalStorageOffered,
     selectedIdentity,
@@ -614,6 +704,28 @@ function AppConnectRequestContent({route, navigation}) {
         ? convertFqnToDisplayFormat(gifted.fullyQualifiedName)
         : identityID)
     );
+  };
+  // Errors name identities by address. Show the names this screen knows them by.
+  const nameIdentities = text => {
+    if (typeof text !== 'string') return text;
+    const known = [
+      ...identities,
+      ...offers.map(offer => ({...offer, systemID: offer.systemID || review.systemId})),
+      ...[...giftIdentities.keys()].map(key => {
+        const [systemID, identityID] = key.split(':');
+        return {identityID, systemID};
+      }),
+    ];
+    return known.reduce((named, {identityID, systemID}) => {
+      const name = identityID && identityName(identityID, systemID);
+      if (!name || name === identityID) return named;
+      // Match the whole address, never part of a longer word or address.
+      const address = new RegExp(
+        `(^|[^A-Za-z0-9])${identityID.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9])`,
+        'g',
+      );
+      return named.replace(address, (match, before) => before + name);
+    }, text);
   };
   const chosenName =
     selectedIdentity &&
@@ -653,7 +765,18 @@ function AppConnectRequestContent({route, navigation}) {
       choosingStorage
         ? item.identityID !== selectedIdentity?.identityID && !unavailableStorage?.has(key(item.systemID, item.identityID))
         : item.systemID === roleSystemID && userCanSelect(item.identityID) && !storageIDs.has(key(item.systemID, item.identityID)),
-    );
+    ).map(item => {
+      // Show which identities would continue a connection they already have.
+      const connection = picker.field === 'user' && connectionOf(item);
+      return connection
+        ? {...item, description: connection.instance ? 'Already approved this install' : 'Already connected to this app'}
+        : item;
+    });
+    // Choosing an offered user takes the gift up. Any other role can only be
+    // filled from a gift that is being claimed, or from this wallet.
+    const selectableOffers = picker.field === 'user'
+      ? offers
+      : getUsableAuthorizationOffers(review, identities, giftRequested);
     const roles =
       picker.field === 'user'
         ? [AppAuthorizationOfferRole.AUTHORITY]
@@ -669,7 +792,7 @@ function AppConnectRequestContent({route, navigation}) {
             AppAuthorizationOfferRole.RECOVERY,
           ];
 
-    for (const offer of offers) {
+    for (const offer of selectableOffers) {
       const systemID = offer.systemID || review.systemId;
       const id = key(systemID, offer.identityID);
       if (
@@ -689,7 +812,7 @@ function AppConnectRequestContent({route, navigation}) {
     }
 
     if (!choosingStorage) {
-      for (const identity of gift?.identities || []) {
+      for (const identity of (giftRequested || picker.field === 'user' ? gift?.identities : null) || []) {
         if (
           identity.systemId !== roleSystemID ||
           identity.unsupportedReason || !userCanSelect(identity.identityAddress) ||
@@ -722,7 +845,7 @@ function AppConnectRequestContent({route, navigation}) {
     }
 
     return choices;
-  }, [picker, identities, review, gift, selectedIdentity, storageBindings, unavailableStorage]);
+  }, [picker, identities, review, gift, giftRequested, connections, selectedIdentity, storageBindings, unavailableStorage]);
   const selectedPickerKey = pickerChoices.find(
     item =>
       item.identityID ===
@@ -746,13 +869,24 @@ function AppConnectRequestContent({route, navigation}) {
     ? 'keys'
     : review.selectionsLocked
     ? 'resume'
-    : review.hasGift && (!gift || gift.requiresPassword)
+    : giftRequested && (!gift || gift.requiresPassword)
     ? 'gift'
-    : selectedIdentity
-    ? 'choose'
-    : 'identity';
+    : !selectedIdentity
+    ? 'identity'
+    : signingIn
+    ? 'signin'
+    // Whether an identity that already approved this app signs in or approves
+    // a new instance is not known until its approval has been verified.
+    : connected && selectionLookupPending
+    ? 'checking'
+    : 'choose';
   const open = OPEN_STAGES.has(stage);
-  const choosingIdentity = stage === 'identity' || stage === 'choose';
+  const choosingIdentity =
+    stage === 'identity' || stage === 'choose' || stage === 'checking' || stage === 'signin';
+  // Signing in sends no transaction, so it never claims a gift. Nothing is
+  // said about the gift until it is known whether a connection exists.
+  const giftUsed = giftRequested && stage !== 'signin';
+  const giftIgnored = !!review?.hasGift && !lookingForConnections && !giftUsed;
   const manualResponse = review?.hasResponseDestination === false;
   const storageIncomplete =
     usingSharedStorage &&
@@ -783,6 +917,7 @@ function AppConnectRequestContent({route, navigation}) {
             ...(recoveryID ? {reviewedRecoveryID: recoveryID} : {}),
             delegateRevision: review?.delegateRevision,
             storageBindings: usingSharedStorage ? storageBindings : [],
+            ...(giftIgnored ? {ignoreGift: true} : {}),
           },
           context,
         ),
@@ -791,6 +926,17 @@ function AppConnectRequestContent({route, navigation}) {
         // The submitted job's new state is returned. Nothing else changed.
         after: result => setReview(previous => ({...previous, ...result})),
       },
+    );
+  // The selected identity already approved this app instance. Its reply needs
+  // no transaction: the workflow verifies that approval again, then signs.
+  const signIn = () =>
+    perform(
+      context =>
+        signInAuthorization(jobId, {selectedIdentity}, context, response => {
+          copyToClipboard(response.toBuffer().toString('hex'));
+          setResponseCopied(true);
+        }),
+      {activity: 'signin'},
     );
   // Nothing of a response is saved. Each delivery, including a retry, signs
   // it again.
@@ -831,6 +977,22 @@ function AppConnectRequestContent({route, navigation}) {
       },
       {after: null},
     );
+  // Either way the review starts again from its defaults: the gift proposes
+  // the connection it sets up, and leaving it returns to the existing one.
+  const restartSelection = optedIn => {
+    chooseGift(optedIn);
+    userEdited.current = false;
+    storageEdits.current = {structure: false, fields: []};
+    chooseIdentity(null);
+    setStorageBindings([]);
+    setExistingStorage(null);
+    setPicker(null);
+  };
+  const includeGift = () => {
+    restartSelection(true);
+    if (!gift) unlockGift();
+  };
+  const leaveGift = () => restartSelection(false);
   const setUpKeys = () => {
     dispatch(setConfigSection('settings-profile'));
     // Redesign route to Profile settings: Home tabs > Settings > Profile.
@@ -874,6 +1036,9 @@ function AppConnectRequestContent({route, navigation}) {
       label: 'Choose identity',
       onPress: () => setPicker({field: 'user'}),
     },
+    checking: {label: 'Checking approval', disabled: true},
+    // Like approving a fee, this is where the user's consent takes effect.
+    signin: {label: 'Sign in', disabled: !enabled, onPress: signIn},
     choose: {
       label: 'Review fees',
       disabled:
@@ -925,7 +1090,7 @@ function AppConnectRequestContent({route, navigation}) {
         after: result => {
           cancelPending.current = null;
           setReview(result);
-          setSelectedIdentity(result.selectedIdentity || selectedIdentity);
+          chooseIdentity(result.selectedIdentity || selectedIdentity);
           setStorageBindings(result.storageBindings || []);
           setPassword('');
           setPicker(null);
@@ -968,7 +1133,14 @@ function AppConnectRequestContent({route, navigation}) {
   const user = chosenName || selectedIdentity?.identityID || null;
   const busy = loading && !feeReview;
   const resultStage = RESULT_STAGES.has(stage);
-  const errorText = error?.message || null;
+  const errorText = nameIdentities(error?.message) || null;
+  const balanceError = nameIdentities(balanceCheck?.error);
+  // A sign-in is one step. An approval reviews, pays and confirms.
+  const signedIn = stage === DELIVERED && review?.signedIn === true;
+  const approvalProblem = addingInstance ? existingStorage.problem : null;
+  // A new instance joins the storage its app already uses. With every role
+  // settled there is nothing left to choose.
+  const keepingStorage = addingInstance && storageIDsLocked && !storageIncomplete;
 
   // A sheet closes before the next one opens.
   const openStoragePicker = (field, index) => {
@@ -1067,8 +1239,8 @@ function AppConnectRequestContent({route, navigation}) {
           </TextAction>,
         );
       }
-    } else if (balanceCheck?.error && stage === 'choose') {
-      notices.push(<ConnectNotice key="balance" tone="danger">{balanceCheck.error}</ConnectNotice>);
+    } else if (balanceError && stage === 'choose') {
+      notices.push(<ConnectNotice key="balance" tone="danger">{balanceError}</ConnectNotice>);
       notices.push(
         <TextAction key="retry" disabled={loading} onPress={refreshProgress} style={styles.inlineAction}>
           Try again
@@ -1081,6 +1253,20 @@ function AppConnectRequestContent({route, navigation}) {
     } else if (selectedIdentity && selectionLookupRequired && !selectionLookupPending &&
       (!recoveryID || existingStorage?.revoked === true)) {
       notices.push(<ConnectNotice key="recovery">{describeRecovery()}</ConnectNotice>);
+    } else if (stage === 'checking') {
+      notices.push(
+        <ConnectNotice key="checking" tone="neutral" accessibilityLiveRegion="polite">
+          <Text style={styles.bold}>{user}</Text> is connected to this app.
+          Checking whether it approved this install…
+        </ConnectNotice>,
+      );
+    } else if (stage === 'signin') {
+      notices.push(
+        <ConnectNotice key="signin" tone="neutral">
+          <Text style={styles.bold}>{user}</Text> already approved this install.
+          Signing in sends no transaction and has no fee.
+        </ConnectNotice>,
+      );
     } else if (stage === 'choose' || stage === 'identity') {
       notices.push(
         <ConnectNotice key="started">
@@ -1097,6 +1283,8 @@ function AppConnectRequestContent({route, navigation}) {
       resume: 'Continue',
       gift: gift?.requiresPassword ? 'Unlock gift' : 'Review gift',
       identity: 'Choose a VerusID',
+      checking: 'Continue',
+      signin: 'Sign in',
       choose: 'Continue',
     };
     const showPrimary = stage !== 'loading' || !!errorText;
@@ -1105,7 +1293,9 @@ function AppConnectRequestContent({route, navigation}) {
         {notices}
         {showPrimary && (
           <AppButton
-            accessibilityLabel={busy && stage === 'preparing' ? 'Preparing connection transaction' : undefined}
+            accessibilityLabel={busy && stage === 'preparing'
+              ? 'Preparing connection transaction'
+              : busy && activity === 'signin' ? 'Signing in' : undefined}
             disabled={continueDisabled}
             height={56}
             onPress={primaryAction.onPress}
@@ -1223,7 +1413,22 @@ function AppConnectRequestContent({route, navigation}) {
     .join('\n');
   const renderReviewRows = () => (
     <>
-      {choosingIdentity && selectedIdentity && optionalStorageOffered && !usingSharedStorage && (
+      {addingInstance && stage === 'choose' && (
+        <ConnectRow
+          title="New install of a connected app"
+          line={`${user} is connected to ${app}, but not to this install.${
+            storageIDsLocked
+              ? ' Connecting lets this install sign with the shared storage of that connection, including the data already in it.'
+              : ' Connecting adds this install to that connection.'}${
+            review.appEncryption
+              ? ' It also gets this app’s encryption keys for your VerusID, which can read data your other installs saved.'
+              : ''}${
+            approvalProblem
+              ? ` An earlier approval of this install could not be checked, so it needs a new one: ${nameIdentities(approvalProblem)}`
+              : ''}`}
+        />
+      )}
+      {stage === 'choose' && optionalStorageOffered && !usingSharedStorage && (
         <ConnectRow
           title="Add shared storage"
           line="Optional. The app keeps your data in a VerusID that you control."
@@ -1235,14 +1440,16 @@ function AppConnectRequestContent({route, navigation}) {
           }}
         />
       )}
-      {(choosingIdentity || stage === 'resume' || stage === 'preparing') && selectedIdentity && usingSharedStorage && (
+      {(stage === 'choose' || stage === 'resume' || stage === 'preparing') && selectedIdentity && usingSharedStorage && (
         <ConnectRow
           title="Shared storage"
           line={storageLookupPending
             ? 'Checking this VerusID’s app storage…'
+            : keepingStorage
+            ? 'Kept from your existing connection.'
             : 'The app can save data here and spend funds sent to it.'}
           identifier={storageLine || null}
-          onPress={choosingIdentity ? () => setSheet('storage') : undefined}
+          onPress={stage === 'choose' ? () => setSheet('storage') : undefined}
         />
       )}
       {review.appEncryption && (open || stage === 'preparing') && (
@@ -1259,7 +1466,22 @@ function AppConnectRequestContent({route, navigation}) {
         existingStorage?.revoked !== true && (choosingIdentity || stage === 'preparing') && (
         <ConnectRow title="Recovery" line={describeRecovery()} />
       )}
-      {review.hasGift && open && stage !== 'keys' && (
+      {giftIgnored && open && stage !== 'keys' && (
+        <View style={[styles.block, {borderTopColor: theme.colors.border}]}>
+          <Text style={[theme.typography.titleRow, {color: theme.colors.textPrimary}]}>
+            Gift from the app
+          </Text>
+          <Text style={[theme.typography.bodyMd, styles.blockLine, {color: theme.colors.textSecondary}]}>
+            You already have a connection to this app, so the gift stays unclaimed.
+          </Text>
+          {!selectionsLocked && !giftChosen && (
+            <TextAction disabled={loading} onPress={includeGift} style={styles.inlineAction}>
+              Use the gift instead
+            </TextAction>
+          )}
+        </View>
+      )}
+      {giftUsed && open && stage !== 'keys' && (
         <View style={[styles.block, {borderTopColor: theme.colors.border}]}>
           <Text style={[theme.typography.titleRow, {color: theme.colors.textPrimary}]}>
             Gift from the app
@@ -1267,6 +1489,11 @@ function AppConnectRequestContent({route, navigation}) {
           <Text style={[theme.typography.bodyMd, styles.blockLine, {color: theme.colors.textSecondary}]}>
             The gift can pay for this connection.
           </Text>
+          {giftChosen && !selectionsLocked && connections?.length > 0 && (
+            <TextAction disabled={loading} onPress={leaveGift} style={styles.inlineAction}>
+              Continue without the gift
+            </TextAction>
+          )}
           {!gift && (
             <SkeletonLoader accessibilityLabel="Loading the gift" style={styles.blockLine}>
               <SkeletonBlock height={20} width="60%" />
@@ -1385,11 +1612,13 @@ function AppConnectRequestContent({route, navigation}) {
     if (delivered) {
       return {
         mark: 'success',
-        title: manualResponse ? 'Answer copied' : 'The app has the answer',
+        title: manualResponse ? 'Answer copied' : signedIn ? 'Signed in' : 'The app has the answer',
         message: manualResponse
           ? (responseCopied
             ? 'Give the answer to the app to finish.'
             : 'The answer was copied. Give it to the app to finish, or copy it again.')
+          : signedIn
+          ? 'The app has the answer. No transaction was sent.'
           : `You can disconnect ${install} in Services, under Connected apps.`,
         actions: (
           <>
@@ -1439,7 +1668,7 @@ function AppConnectRequestContent({route, navigation}) {
         confirm: 'Cancel request',
       };
 
-  const storageSheetVisible = sheet === 'storage' && choosingIdentity && !!selectedIdentity && usingSharedStorage;
+  const storageSheetVisible = sheet === 'storage' && stage === 'choose' && usingSharedStorage;
   // Only a sheet that is really shown holds back the result sheet.
   const anySheetOpen = storageSheetVisible || picker != null ||
     (sheet === 'how' && !!review) || (sheet === 'channel' && !!review?.appEncryption);
@@ -1449,7 +1678,8 @@ function AppConnectRequestContent({route, navigation}) {
   // A result sheet can arrive without a user action while preparing, sending
   // or waiting, so the requester details stay closed then; a details sheet
   // that is still closing holds the result sheet back until it is gone.
-  const detailsLocked = stage === 'preparing' || stage === 'submitting' || stage === WAITING;
+  const detailsLocked = stage === 'preparing' || stage === 'submitting' || stage === WAITING ||
+    (loading && activity === 'signin');
 
   return (
     <SafeAreaView edges={['top', 'left', 'right']} style={[styles.screen, {backgroundColor: theme.colors.background}]}>
@@ -1561,6 +1791,7 @@ function AppConnectRequestContent({route, navigation}) {
           app={app}
           user={user}
           withStorage={usingSharedStorage}
+          signIn={stage === 'signin'}
         />
       )}
 
@@ -1575,7 +1806,9 @@ function AppConnectRequestContent({route, navigation}) {
               : ''}`}
         </InfoSheetTopic>
         <InfoSheetTopic title="What stays in the wallet">
-          Your wallet seed. The wallet sends the channel keys only after the connection confirms.
+          {stage === 'signin'
+            ? 'Your wallet seed. The wallet sends the channel keys when you sign in.'
+            : 'Your wallet seed. The wallet sends the channel keys only after the connection confirms.'}
         </InfoSheetTopic>
       </InfoSheet>
 
@@ -1682,7 +1915,7 @@ function AppConnectRequestContent({route, navigation}) {
         )}
         <Text style={[theme.typography.bodySm, styles.sheetNote, {color: theme.colors.textSecondary}]}>
           {storageIncomplete && !storageLookupPending && !storageLookupFailed
-            ? balanceCheck?.error || (balancePending
+            ? balanceError || (balancePending
               ? 'Checking the storage balance…'
               : 'Choose a VerusID for each storage role to continue.')
             : 'A storage VerusID from your wallet must be empty.'}
@@ -1724,10 +1957,18 @@ function AppConnectRequestContent({route, navigation}) {
               if (!picker) return;
               if (picker.field === 'user') {
                 userEdited.current = true;
-                setSelectedIdentity({
+                const identity = {
                   identityID: item.identityID,
                   systemID: item.systemID,
-                });
+                };
+                chooseIdentity(identity);
+                // An identity with no connection to continue takes the gift up.
+                if (
+                  !gift &&
+                  usesAuthorizationGift(review.hasGift, giftChosen, connections, identity)
+                ) {
+                  unlockGift();
+                }
               } else {
                 if (
                   storageLookupPending ||
