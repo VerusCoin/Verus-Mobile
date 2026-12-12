@@ -10,6 +10,8 @@ const mockCancel = jest.fn();
 const mockSignIn = jest.fn();
 const mockConnections = jest.fn(async () => []);
 const mockRelationship = jest.fn(async () => ({relationship: null}));
+// His selection defaults; the stage tests replace them with no proposal.
+let mockRealDefaults = false;
 
 jest.mock('react-redux', () =>
   require('../../../../tests/helpers/mockReactRedux')({useSelector: selector => selector(mockState)}));
@@ -57,7 +59,9 @@ jest.mock('../../../../utils/appAuthorization/workflow', () => ({
 jest.mock('../../../../utils/appAuthorization/gift', () => ({loadAuthorizationGift: jest.fn(async () => ({identities: [], currencies: []}))}));
 jest.mock('../../../../utils/appAuthorization/reviewSelections', () => ({
   ...jest.requireActual('../../../../utils/appAuthorization/reviewSelections'),
-  getAuthorizationSelectionDefaults: () => ({user: null, revocationIDs: [], recoveryIDs: []}),
+  getAuthorizationSelectionDefaults: (...args) => (mockRealDefaults
+    ? jest.requireActual('../../../../utils/appAuthorization/reviewSelections').getAuthorizationSelectionDefaults(...args)
+    : {user: null, revocationIDs: [], recoveryIDs: []}),
 }));
 jest.mock('../../../../utils/appAuthorization/plan', () => ({
   assertStorageIdentityEmpty: jest.fn(async () => {}),
@@ -125,6 +129,7 @@ const render = async () => {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockRealDefaults = false;
   mockConnections.mockImplementation(async () => []);
   mockRelationship.mockImplementation(async () => ({relationship: null}));
   mockState = {
@@ -261,4 +266,39 @@ it('keeps identity names on the request card after the request is cancelled', as
   expect(plain(view)).toContain('device42.Journal@');
   expect(plain(view)).not.toContain('iApp');
   expect(plain(view)).not.toContain('iDelegate');
+});
+
+const signInWithGift = async () => {
+  mockRealDefaults = true;
+  mockReview = {...baseReview(AUTHORIZATION_STATUS.REVIEW), hasGift: true};
+  mockConnections.mockImplementation(async () => [{identityID: 'iUser', systemID: 'iSys', instance: true}]);
+  mockRelationship.mockImplementation(async () => ({relationship: 'instance'}));
+  const view = await render();
+  expect(texts(view)).toEqual(expect.arrayContaining([
+    'You already have a connection to this app, so the gift stays unclaimed.',
+    'Use the gift instead',
+    'Sign in',
+  ]));
+  return view;
+};
+
+it('shows a failed gift check after the gift is chosen from Sign in, and clears it when the gift is left', async () => {
+  const {loadAuthorizationGift} = require('../../../../utils/appAuthorization/gift');
+  const failure = 'The complete gift could not be checked. Retry when all supported identity networks are available.';
+  loadAuthorizationGift.mockImplementationOnce(async () => {
+    throw new Error(failure);
+  });
+  const view = await signInWithGift();
+
+  await act(async () => pressable(view, 'Use the gift instead').props.onPress());
+  await flush();
+  expect(loadAuthorizationGift).toHaveBeenCalledTimes(1);
+  expect(texts(view)).toEqual(expect.arrayContaining([failure, 'Continue without the gift']));
+  expect(view.root.findAll(node => node.type === 'Text' && node.props.children === 'Try again')).toHaveLength(1);
+  expect(view.root.findAll(node => node.props?.accessibilityLabel === 'Loading the gift')).toHaveLength(0);
+
+  await act(async () => pressable(view, 'Continue without the gift').props.onPress());
+  await flush();
+  expect(texts(view)).not.toContain(failure);
+  expect(texts(view)).toEqual(expect.arrayContaining(['Use the gift instead', 'Sign in']));
 });
