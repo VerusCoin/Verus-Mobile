@@ -114,6 +114,17 @@ const RESULT_STAGES = new Set([WAITING, CONFIRMED, DELIVERED, CANCELLED, EXPIRED
 const SUBMISSION_EXPIRED =
   'The connection expired before it confirmed. Check the fee again to send it.';
 
+// The request header is plain wrapped text, so a long VerusID name would break
+// inside a word. Give way with a middle ellipsis that keeps the @, as DESIGN.md
+// does for a name on one line; the full name stays in the details and sheets.
+const HEADER_NAME_MAX = 26;
+const headerName = name => {
+  const text = String(name || '');
+  return text.length <= HEADER_NAME_MAX
+    ? text
+    : `${text.slice(0, 14)}\u2026${text.slice(-10)}`;
+};
+
 const sameIdentity = (left, right) =>
   left?.identityID === right?.identityID && left?.systemID === right?.systemID;
 
@@ -1388,7 +1399,7 @@ function AppConnectRequestContent({route, navigation}) {
       rows.push(<FactRow key="gift" label="Gift from the app" value={`${giftTotal.amount} ${giftTotal.name}`} />);
     }
     // Name the storage VerusIDs this payment binds, on the network it pays on.
-    // A gift "To shared storage" row below already names its own storage.
+    // A gift "Shared storage" row below already names its own storage.
     const giftStorageIDs = new Set((giftAllocation?.storage || []).map(allocation => allocation.identityID));
     const boundStorage = [...new Set(storageBindings
       .filter(binding => binding.storageIdentity &&
@@ -1417,13 +1428,13 @@ function AppConnectRequestContent({route, navigation}) {
         />,
         <FactRow
           key={`storage-to:${allocation.identityID}`}
-          label="To shared storage"
+          label="Shared storage"
           value={identityName(allocation.identityID, feeReview.systemID)}
         />,
       ));
       rows.push(
         <FactRow key="reserve" label="Your reserve" value={`${giftAllocation.reserve.coins} ${ticker}`} />,
-        <FactRow key="reserve-to" label="To your identity" value={reserveName} />,
+        <FactRow key="reserve-to" label="Your identity" value={reserveName} />,
       );
     } else {
       rows.push(<FactRow key="paid" label="Paid from" value={paidFromGift ? 'The gift' : 'Wallet funds'} />);
@@ -1651,7 +1662,7 @@ function AppConnectRequestContent({route, navigation}) {
         actions: (
           <>
             <StatusSheetButton
-              accessibilityLabel={loading ? 'Checking confirmation' : undefined}
+              accessibilityLabel={loading ? 'Checking confirmation' : notifyLabel}
               disabled={loading}
               onPress={notifyApp}>
               {notifyLabel}
@@ -1761,7 +1772,7 @@ function AppConnectRequestContent({route, navigation}) {
             </SkeletonLoader>
           ) : compactCard ? (
             <RequestCardCompact
-              action={`wants to connect as ${app} to`}
+              action={`wants to connect as ${headerName(app)} to`}
               requester={requester}
               responderName={user || 'No VerusID chosen'}
               sections={requestSections}
@@ -1773,7 +1784,7 @@ function AppConnectRequestContent({route, navigation}) {
           ) : (
             <>
               <RequestCard
-                action={`wants to connect as ${app}`}
+                action={`wants to connect as ${headerName(app)}`}
                 requester={requester}
                 sections={requestSections}
                 closeDetails={resultStage}
