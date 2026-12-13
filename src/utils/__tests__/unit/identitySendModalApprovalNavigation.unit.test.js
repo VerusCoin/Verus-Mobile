@@ -140,6 +140,26 @@ test.each([[Revoke, mockRevokeRender], [Recover, mockRecoverRender]])(
   },
 );
 
+test.each([[Revoke, mockRevokeRender, 'revocation'], [Recover, mockRecoverRender, 'recovery']])(
+  '%p shows the not-sent message, not delivery unknown, when the node refuses a spent input', async (Component, render, operation) => {
+    const built = {hex: 'reviewed-hex', utxos: [], fundingApproval: {nativeFee: '10000'}};
+    const context = {systemId: 'system', modalRequestId: 'request'};
+    const props = {route: {params: {txHex: built.hex, utxos: [], fundingApproval: built.fundingApproval, updateContext: context,
+      revocationResult: built, recoveryResult: built}}, navigation: {navigate: jest.fn()},
+      setLoading: jest.fn(), setPreventExit: jest.fn(), setModalHeight: jest.fn()};
+    mockSubmit.mockRejectedValueOnce(Object.assign(new Error('18: bad-txns-inputs-spent'), {
+      code: 'BROADCAST_UNKNOWN', nodeRejected: true, rejection: '18: bad-txns-inputs-spent', txid: 'refused-tx',
+    }));
+    let mounted;
+    act(() => { mounted = create(<Component {...props} />); });
+    await acknowledge(render);
+    await act(async () => render.mock.calls.at(-1)[0].submitData());
+    expect(props.navigation.navigate).not.toHaveBeenCalled();
+    expect(render.mock.calls.at(-1)[0].submitError).toBe(`The ${operation} was not sent. The funds it uses may have changed. Go back and review it again.`);
+    act(() => mounted.unmount());
+  },
+);
+
 test.each([
   require('../../../components/SendModal/RevokeIdentity/RevokeIdentityResult/RevokeIdentityResult.render').RevokeIdentityResultRender,
   require('../../../components/SendModal/RecoverIdentity/RecoverIdentityResult/RecoverIdentityResult.render').RecoverIdentityResultRender,
