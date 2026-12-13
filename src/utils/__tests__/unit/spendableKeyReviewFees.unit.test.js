@@ -53,7 +53,7 @@ test('names what the claim leaves on the key before asking for approval', async 
     {...plan(), unclaimable: [{systemId: 'native', currencyId: 'native', satoshis: '5000', amount: '0.00005'}]},
     currency => currency === 'native' ? 'VRSCTEST' : 'Reserve',
   );
-  const [, message, buttons] = Alert.alert.mock.calls[0];
+  const [, message, buttons] = createAlert.mock.calls[0];
   expect(message).toContain('Not included in this claim:\n\n0.00005 VRSCTEST');
   expect(message).toContain('They stay on the key.');
   expect(message.indexOf('Not included')).toBeLessThan(message.indexOf('Continue with this claim?'));
@@ -62,5 +62,5 @@ test('names what the claim leaves on the key before asking for approval', async 
 });
 test('says nothing about leftovers when the whole key is claimed', () => {
   confirmVerifiedClaimFees({...plan(), unclaimable: []});
-  expect(Alert.alert.mock.calls[0][1]).not.toContain('Not included');
+  expect(createAlert.mock.calls[0][1]).not.toContain('Not included');
 });
