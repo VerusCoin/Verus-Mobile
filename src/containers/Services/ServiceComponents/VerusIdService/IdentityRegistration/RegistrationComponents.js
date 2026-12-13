@@ -249,9 +249,11 @@ export const StatusBadge = ({status}) => {
   </View>;
 };
 
-export const RegistrationListItem = ({job, onPress, disabled, busy, onDelete, deleteDisabled, deleting}) => {
+// Deleting is not tied to `disabled`: opening a registration can be unavailable
+// or in progress while its saved record can still be removed.
+export const RegistrationListItem = ({job, onPress, disabled, busy, onDelete, deleteDisabled = disabled, deleting}) => {
   const state = registrationState(job.status);
-  const cannotDelete = !!disabled || !!deleteDisabled || !!deleting;
+  const cannotDelete = !!deleteDisabled || !!deleting;
   return <View style={styles.card}>
     <Pressable accessibilityRole="button" accessibilityLabel={`${job.displayName || job.name}. ${state.title}. ${busy ? 'Opening registration' : state.action}`}
       disabled={disabled || deleting} accessibilityState={{disabled: !!disabled || !!deleting, busy: !!busy}}

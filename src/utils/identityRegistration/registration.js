@@ -22,6 +22,7 @@ import {
   updateRegistrationJob,
   publishRegistrationState,
   removeRegistrationJob,
+  deleteRegistrationJob,
 } from '../../actions/actions/services/dispatchers/verusid/registration';
 import {linkVerusId} from '../../actions/actions/services/dispatchers/verusid/verusid';
 import {STORAGE_IDENTITY_NOT_LINKABLE} from '../constants/services';
@@ -1172,22 +1173,13 @@ export const reconcileRegistration = async (jobId, requestContext) => {
   );
 };
 
-export const deleteRegistration = async (jobId, expectedDeletionKind, requestContext) => {
+// Deleting discards only the saved record, so it is available at every stage.
+// It takes no job lock and makes no network request: a registration that is
+// busy, failed, unreachable or unreadable can still be removed. Work still
+// running for the job fails at its next save, which never recreates a record.
+export const deleteRegistration = async (jobId, confirmedDeletionKind, requestContext) => {
   const context = createRegistrationContext(requestContext);
-  return exclusive(jobId, context, async () => {
-    const job = await readJob(jobId, context);
-    if (!expectedDeletionKind || registrationDeletionKind(job) !== expectedDeletionKind) {
-      throw errorWithCode('REGISTRATION_CHANGED', 'Registration changed. Review its current status before deleting it.');
-    }
-    if (expectedDeletionKind === 'completed') {
-      // Deleting completed history needs proof that its exact saved transaction
-      // remains confirmed, not reapproval of its historical funding plan.
-      const confirmation = await transactionEvidence(job, 'registration', context);
-      if (!confirmation?.confirmed)
-        throw new Error('Registration is still in progress. Its payment record cannot be deleted yet.');
-    }
-    return guarded(context, () => removeRegistrationJob(jobId, job.revision, context));
-  });
+  return guarded(context, () => deleteRegistrationJob(jobId, confirmedDeletionKind, context));
 };
 
 export const linkRegisteredIdentity = async (jobId, requestContext) => {

@@ -72,11 +72,11 @@ export const validateAppEncryptionRequestDetails = async (request, details, deta
   }
 
   // Nested targets only need a valid identity identifier, not an on-chain record.
-  if (details.hasDerivationID()) {
+  if (details.hasSecondaryDerivationID()) {
     try {
-      decodeDestination(details.derivationID.toIAddress(), I_ADDR_VERSION);
+      decodeDestination(details.secondaryDerivationID.toIAddress(), I_ADDR_VERSION);
     } catch (e) {
-      throw new Error("Invalid derivationID: " + (e.message || "unable to parse i-address"));
+      throw new Error("Invalid secondaryDerivationID: " + (e.message || "unable to parse i-address"));
     }
   }
 };

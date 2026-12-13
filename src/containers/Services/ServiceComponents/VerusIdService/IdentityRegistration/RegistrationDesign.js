@@ -50,7 +50,7 @@ export const RegistrationSkeleton = ({label = 'Loading costs'}) => {
 };
 
 export const RegistrationPage = ({children, error, refreshing = false, onRefresh, footer,
-  navigation, title = 'New VerusID', busy = false, busyRef, info, showHeader = true, onRetry,
+  navigation, title = 'New VerusID', busy = false, busyRef, info, infoDisabled = busy, showHeader = true, onRetry,
   onBack, onClose, progress, keepKeyboardOnScroll = false}) => {
   const theme = useAppTheme();
   const styles = useRegistrationStyles();
@@ -83,8 +83,10 @@ export const RegistrationPage = ({children, error, refreshing = false, onRefresh
   }, [onBack, onClose, busy, infoVisible]));
   // The left action is absent in this combined task. Info and Close share the
   // header's right action slot. Existing ProgressHeader consumers are unchanged.
+  // A saved registration's Info holds its Delete, which never waits for the
+  // screen's other actions, so those screens keep Info enabled while busy.
   const rightAction = <View style={{flexDirection: 'row', width: info ? 88 : 44, alignSelf: 'flex-end', justifyContent: 'flex-end'}}>
-    {info && <Pressable accessibilityRole="button" accessibilityLabel="About this registration" disabled={busy}
+    {info && <Pressable accessibilityRole="button" accessibilityLabel="About this registration" disabled={infoDisabled}
       onPress={() => setInfoVisible(true)} style={styles.iconButton}>
       <Info size={23} strokeWidth={2.2} color={theme.colors.textPrimary} />
     </Pressable>}

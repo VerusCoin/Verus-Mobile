@@ -840,9 +840,9 @@ const AppEncryptionRequestInfoContent = props => {
       {label: 'App scope', value: appScopeFqn || appScopeID, copy: true, valueStyle: !appScopeFqn || appScopeFqn === appScopeID ? reviewStyles.identifier : undefined},
       appScopeFqn && appScopeFqn !== appScopeID ? {label: 'App scope ID', value: appScopeID, copy: true, valueStyle: reviewStyles.identifier} : null,
       {label: 'Primary key number', value: `#${derivationNumber}`},
-      hasDerivationID ? {label: 'Nested identity', value: derivationIdFqn || derivationIdentityID, copy: true, valueStyle: !derivationIdFqn || derivationIdFqn === derivationIdentityID ? reviewStyles.identifier : undefined} : null,
+      hasDerivationID ? {label: 'Nested VerusID', value: derivationIdFqn || derivationIdentityID, copy: true, valueStyle: !derivationIdFqn || derivationIdFqn === derivationIdentityID ? reviewStyles.identifier : undefined} : null,
       hasDerivationID && derivationIdFqn && derivationIdFqn !== derivationIdentityID
-        ? {label: 'Nested identity ID', value: derivationIdentityID, copy: true, valueStyle: reviewStyles.identifier} : null,
+        ? {label: 'Nested VerusID address', value: derivationIdentityID, copy: true, valueStyle: reviewStyles.identifier} : null,
       hasDerivationID ? {label: 'Secondary key number', value: `#${secondaryDerivationNumber}`} : null,
       hasRequestID ? {label: 'Request ID', value: requestIdFqn, copy: true} : null,
       {label: 'Response encryption recipient', value: encryptResponseToAddress, copy: true, valueStyle: reviewStyles.identifier},

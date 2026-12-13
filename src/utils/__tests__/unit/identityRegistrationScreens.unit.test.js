@@ -1390,13 +1390,286 @@ it.each(['registration_broadcast', 'registration_signed'])('warns before deletin
   expect(text).toContain('until block 1,284,536.');
   expect(text).toContain('Already paid0.0001 VRSC');
   expect(text).toContain('Can still be paid100 VRSC');
-  expect(sheet.props.message).toBe('If it confirms, the VerusID is created and 100 VRSC is spent. Add it with Link VerusID.');
+  expect(sheet.props.message).toBe('If it confirms, the VerusID is created and 100 VRSC is spent. Add it with Link VerusID. After you delete this registration, you cannot check, retry or finish it here. Paid fees do not come back.');
   expect(sheet.props.confirmLabel).toBe('Delete anyway');
   expect(sheet.props.destructive).toBe(true);
   await press(view.root.findAllByType(AppButton).find(node => node.props.children === 'Delete anyway'));
   await act(async () => { jest.advanceTimersByTime(1000); });
   expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'registration', expect.any(Object));
   expect(mockApi.retryBroadcast).not.toHaveBeenCalled();
+});
+
+// Upstream 8cec31ddc: every saved registration can be deleted, at any stage.
+// His tests drove the replaced upstream list (IdentityRegistrationStart) and
+// progress screen through native alerts. They are ported to the redesigned
+// surfaces: the VerusID tab's row menu replaces the home list, and Progress
+// keeps Delete in its About this registration sheet. The confirmation is the
+// redesigned AcknowledgeSheet, so each warning is the redesign's text for the
+// same stage, and Progress leaves with goBack instead of opening the list.
+const menuDelete = async (view, name = 'saved@') => {
+  await press(rowButton(view, `More options for ${name}`));
+  await press(rowButton(view, 'Delete registration'));
+  await act(async () => { jest.advanceTimersByTime(1000); });
+};
+const deleteSheet = view => view.root.findByType(AcknowledgeSheet);
+const confirmSheet = async (view, label = 'Delete') => {
+  await press(view.root.findAllByType(AppButton).find(node => node.props.children === label));
+  await act(async () => { jest.advanceTimersByTime(1000); });
+};
+const signedWarning = 'Delete does not stop the second payment';
+
+// 'complete' rows are not shown in the redesigned tab (a linked VerusID), so a
+// completed registration is deleted from its 'registered' row.
+it.each([
+  ['draft', 'commitment_prepared', 'No payment was made.', 'Delete'],
+  ['completed', 'registered', 'The VerusID stays on the blockchain.', 'Delete'],
+  ['commitment', 'commitment_spent', 'This payment does not come back.', 'Delete'],
+  ['registration', 'registration_signed', signedWarning, 'Delete anyway'],
+  ['registration', 'registration_broadcast', signedWarning, 'Delete anyway'],
+  ['registration', 'registration_broadcast_unknown', signedWarning, 'Delete anyway'],
+  ['registration', 'registration_expired', signedWarning, 'Delete anyway'],
+])('deletes a %s from the VerusID tab in state %s from its summary, only after confirmation', async (deletionKind, status, warning, confirmLabel) => {
+  jest.useFakeTimers();
+  // The full review cannot be read; the list summary is enough.
+  mockApi.getRegistrationReview.mockRejectedValue(new Error('Unable to reach the server.'));
+  const jobs = {saved: {id: 'saved', displayName: 'saved@', status, deletionKind, createdAt: 1}};
+  const view = await renderRows(jobs, makeNavigation());
+  await menuDelete(view);
+  expect(mockApi.deleteRegistration).not.toHaveBeenCalled();
+  expect(deleteSheet(view).props.visible).toBe(true);
+  expect(textContent(deleteSheet(view)) + deleteSheet(view).props.message).toContain(warning);
+  await confirmSheet(view, 'Keep registration');
+  expect(mockApi.deleteRegistration).not.toHaveBeenCalled();
+  await menuDelete(view);
+  await confirmSheet(view, confirmLabel);
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('saved', deletionKind, expect.any(Object));
+  expect(mockApi.deleteRegistration).toHaveBeenCalledTimes(1);
+  expect(deleteSheet(view).props.visible).toBe(false);
+  expect(mockCreateAlert).not.toHaveBeenCalled();
+  expect(mockApi.approveCommitment).not.toHaveBeenCalled();
+  expect(mockApi.approveRegistration).not.toHaveBeenCalled();
+  expect(mockApi.retryBroadcast).not.toHaveBeenCalled();
+});
+
+it.each([undefined, null, 'a-classification-from-another-version'])(
+  'always offers deletion from the VerusID tab, using the strongest warning for classification %p', async deletionKind => {
+    jest.useFakeTimers();
+    mockApi.getRegistrationReview.mockRejectedValue(new Error('Unable to reach the server.'));
+    const jobs = {saved: {id: 'saved', displayName: 'saved@', status: 'registration_signed', deletionKind, createdAt: 1}};
+    const view = await renderRows(jobs, makeNavigation());
+    await menuDelete(view);
+    expect(textContent(deleteSheet(view))).toContain(signedWarning);
+    await confirmSheet(view, 'Delete anyway');
+    expect(mockApi.deleteRegistration).toHaveBeenCalledWith('saved', 'registration', expect.any(Object));
+  },
+);
+
+it('opens the delete warning from the summary when the full review never answers', async () => {
+  jest.useFakeTimers();
+  mockApi.getRegistrationReview.mockReturnValue(new Promise(() => {}));
+  const jobs = {saved: {id: 'saved', displayName: 'saved@', status: 'registration_signed', deletionKind: 'registration', createdAt: 1}};
+  const view = await renderRows(jobs, makeNavigation());
+  await press(rowButton(view, 'More options for saved@'));
+  await press(rowButton(view, 'Delete registration'));
+  // The menu closes first; then the read gets its time limit.
+  await act(async () => { jest.advanceTimersByTime(1000); });
+  expect(deleteSheet(view).props.visible).toBe(false);
+  await act(async () => { jest.advanceTimersByTime(3000); });
+  expect(deleteSheet(view).props.visible).toBe(true);
+  expect(textContent(deleteSheet(view))).toContain(signedWarning);
+  await confirmSheet(view, 'Delete anyway');
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('saved', 'registration', expect.any(Object));
+});
+
+// '01' and a value past the safe range pass the summary's digit check but
+// fail the amount formatter (Codex review of this merge).
+it.each([undefined, 'not-an-amount', '', '01', '9223372036854775808'])('still asks before deleting a commitment whose saved fee (%p) cannot be shown', async commitmentFee => {
+  jest.useFakeTimers();
+  mockApi.getRegistrationReview.mockRejectedValue(new Error('Unable to reach the server.'));
+  const jobs = {saved: {id: 'saved', displayName: 'saved@', systemId: 'chain', status: 'commitment_confirmed', deletionKind: 'commitment', commitmentFee, createdAt: 1}};
+  const view = await renderRows(jobs, makeNavigation());
+  await menuDelete(view);
+  expect(deleteSheet(view).props.message).toContain('This payment does not come back.');
+  expect(deleteSheet(view).props.message).toContain('cannot finish this registration');
+  expect(textContent(deleteSheet(view))).not.toContain('Already paid');
+  await confirmSheet(view);
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('saved', 'commitment', expect.any(Object));
+});
+
+it('names a registration without a display name when asking to delete it', async () => {
+  jest.useFakeTimers();
+  mockApi.getRegistrationReview.mockRejectedValue(new Error('Unable to reach the server.'));
+  const jobs = {saved: {id: 'saved', status: 'commitment_prepared', deletionKind: 'draft', createdAt: 1}};
+  const view = await renderRows(jobs, makeNavigation());
+  await press(view.root.findAll(node => node.props.onPress && String(node.props.accessibilityLabel).startsWith('More options for'))[0]);
+  await press(rowButton(view, 'Delete registration'));
+  await act(async () => { jest.advanceTimersByTime(1000); });
+  expect(deleteSheet(view).props.title).toBe('Delete registration?');
+});
+
+it('reports a failed deletion from the VerusID tab, keeps the registration and lets it be tried again', async () => {
+  jest.useFakeTimers();
+  mockApi.getRegistrationReview.mockRejectedValue(new Error('Unable to reach the server.'));
+  mockApi.deleteRegistration.mockRejectedValueOnce(new Error('Registration changed. Review its current status before deleting it.'));
+  const jobs = {saved: {id: 'saved', displayName: 'saved@', status: 'registration_signed', deletionKind: 'registration', createdAt: 1}};
+  const view = await renderRows(jobs, makeNavigation());
+  await menuDelete(view);
+  await confirmSheet(view, 'Delete anyway');
+  expect(mockCreateAlert).toHaveBeenCalledWith('Registration not deleted', 'Registration changed. Review its current status before deleting it.');
+  expect(textContent(view.root)).toContain('saved@');
+  expect(rowButton(view, 'More options for saved@').props.disabled).toBe(false);
+  await menuDelete(view);
+  await confirmSheet(view, 'Delete anyway');
+  expect(mockApi.deleteRegistration).toHaveBeenCalledTimes(2);
+});
+
+it('runs one deletion at a time from the VerusID tab', async () => {
+  jest.useFakeTimers();
+  const jobs = {
+    other: {id: 'other', displayName: 'other@', status: 'commitment_prepared', deletionKind: 'draft', createdAt: 2},
+    saved: {id: 'saved', displayName: 'saved@', status: 'commitment_prepared', deletionKind: 'draft', createdAt: 1},
+  };
+  setSavedReview({...review, jobId: 'saved', displayName: 'saved@', status: 'commitment_prepared', deletionKind: 'draft'});
+  let finishDeleting;
+  mockApi.deleteRegistration.mockReturnValueOnce(new Promise(resolve => {finishDeleting = resolve;}));
+  const view = await renderRows(jobs, makeNavigation());
+  await menuDelete(view);
+  await press(view.root.findAllByType(AppButton).find(node => node.props.children === 'Delete'));
+  await act(async () => { jest.advanceTimersByTime(1000); });
+  expect(mockApi.deleteRegistration).toHaveBeenCalledTimes(1);
+
+  expect(rowButton(view, 'More options for other@').props.disabled).toBe(true);
+  expect(rowButton(view, 'More options for saved@').props.disabled).toBe(true);
+  await act(async () => { finishDeleting(); });
+  expect(rowButton(view, 'More options for other@').props.disabled).toBe(false);
+  expect(mockApi.deleteRegistration).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ['cannot be checked', () => {
+    mockApi.getRegistrationReview.mockRejectedValue(new Error('Unable to reach the server.'));
+    mockApi.reconcileRegistration.mockRejectedValue(new Error('Unable to reach the server.'));
+  }],
+  ['is still being checked by a server that never answers', () => {
+    mockApi.getRegistrationReview.mockReturnValue(new Promise(() => {}));
+    mockApi.reconcileRegistration.mockReturnValue(new Promise(() => {}));
+  }],
+])('deletes from progress using the saved summary when the registration %s', async (_description, arrange) => {
+  jest.useFakeTimers();
+  const goBack = jest.fn();
+  const navigation = makeNavigation({getParent: () => ({goBack, reset: jest.fn()})});
+  mockState.channelStore_verusid.registrationJobs.job = {
+    id: 'job', displayName: 'alice@', status: 'registration_signed', deletionKind: 'registration', createdAt: 1,
+  };
+  arrange();
+  const view = await mount(IdentityRegistrationProgress, {navigation});
+  await openDelete(view);
+  expect(deleteSheet(view).props.title).toBe('Delete alice@?');
+  expect(textContent(deleteSheet(view))).toContain(signedWarning);
+  await confirmSheet(view, 'Delete anyway');
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'registration', expect.any(Object));
+  expect(goBack).toHaveBeenCalledTimes(1);
+});
+
+it('deletes from progress while its own action is still running', async () => {
+  jest.useFakeTimers();
+  const goBack = jest.fn();
+  const navigation = makeNavigation({getParent: () => ({goBack, reset: jest.fn()})});
+  setSavedReview({...review, status: 'registration_signed', deletionKind: 'registration', registrationCanStillConfirm: true});
+  mockApi.retryBroadcast.mockReturnValue(new Promise(() => {}));
+  const view = await mount(IdentityRegistrationProgress, {navigation});
+  // Start the action without waiting for it: it never settles.
+  await act(async () => { footerAction(view, 'Retry sending').props.onPress(); });
+  expect(mockApi.retryBroadcast).toHaveBeenCalledTimes(1);
+  expect(footerAction(view, 'Done for now').props.disabled).toBe(true);
+  // Info, which holds Delete, stays enabled while the action runs.
+  expect(view.root.findAll(node => node.props.accessibilityLabel === 'About this registration' && node.props.onPress)[0]
+    .props.disabled).toBe(false);
+
+  await openDelete(view);
+  await confirmSheet(view, 'Delete anyway');
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'registration', expect.any(Object));
+  expect(goBack).toHaveBeenCalledTimes(1);
+});
+
+it('warns from the current saved classification when the progress review on screen is older', async () => {
+  jest.useFakeTimers();
+  setSavedReview({...review, status: 'registration_prepared', deletionKind: 'commitment', registrationCanStillConfirm: false});
+  mockState.channelStore_verusid.registrationJobs.job = {
+    id: 'job', displayName: 'alice@', status: 'registration_signed', deletionKind: 'registration', createdAt: 1,
+  };
+  const view = await mount(IdentityRegistrationProgress);
+  await openDelete(view);
+  expect(textContent(deleteSheet(view))).toContain(signedWarning);
+  await confirmSheet(view, 'Delete anyway');
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'registration', expect.any(Object));
+});
+
+// The kind sent is the one whose warning was shown, even if the saved stage
+// moves on while the sheet is open or closing; the engine then refuses it.
+it('sends the kind of the warning that was shown, not a later one', async () => {
+  jest.useFakeTimers();
+  mockApi.getRegistrationReview.mockRejectedValue(new Error('Unable to reach the server.'));
+  mockApi.reconcileRegistration.mockRejectedValue(new Error('Unable to reach the server.'));
+  mockState.channelStore_verusid.registrationJobs.job = {
+    id: 'job', displayName: 'alice@', systemId: 'chain', chainTicker: 'VRSC', status: 'commitment_confirmed', deletionKind: 'commitment', commitmentFee: '10000', createdAt: 1,
+  };
+  const view = await mount(IdentityRegistrationProgress);
+  await openDelete(view);
+  expect(textContent(deleteSheet(view))).toContain('Already paid0.0001 VRSC');
+  mockState.channelStore_verusid.registrationJobs.job = {
+    ...mockState.channelStore_verusid.registrationJobs.job, status: 'registration_signed', deletionKind: 'registration',
+  };
+  await act(async () => { mockFocusListeners.forEach(listener => listener()); });
+  expect(textContent(deleteSheet(view))).not.toContain(signedWarning);
+  await confirmSheet(view);
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'commitment', expect.any(Object));
+});
+
+it('warns about a replacement second payment when the review on screen still shows the expired one', async () => {
+  jest.useFakeTimers();
+  setSavedReview({...review, status: 'registration_expired', deletionKind: 'registration', registrationCanStillConfirm: false,
+    quote: {...review.quote, totalRequired: {[review.systemId]: '10000000000'}}});
+  mockState.channelStore_verusid.registrationJobs.job = {
+    id: 'job', displayName: 'alice@', status: 'registration_signed', deletionKind: 'registration', createdAt: 1,
+  };
+  const view = await mount(IdentityRegistrationProgress);
+  await openDelete(view);
+  const text = textContent(deleteSheet(view));
+  expect(text).toContain(signedWarning);
+  // The expired payment's amount is not shown as the one at risk.
+  expect(text).not.toContain('Can still be paid100 VRSC');
+  await confirmSheet(view, 'Delete anyway');
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'registration', expect.any(Object));
+});
+
+it('offers no deletion from progress when nothing is known about the registration', async () => {
+  jest.useFakeTimers();
+  mockApi.getRegistrationReview.mockRejectedValue(new Error('Identity registration was not found in this wallet.'));
+  mockApi.reconcileRegistration.mockRejectedValue(new Error('Identity registration was not found in this wallet.'));
+  const view = await mount(IdentityRegistrationProgress);
+  // The redesign names it a VerusID in its error text.
+  expect(textContent(view.root)).toContain('VerusID registration was not found in this wallet.');
+  await press(view.root.findAll(node => node.props.accessibilityLabel === 'About this registration' && node.props.onPress)[0]);
+  expect(view.root.findAllByType(TextAction).find(node => node.props.children === 'Delete registration')).toBeUndefined();
+});
+
+// The same port on Check details: a saved draft whose review cannot be read is
+// deleted from its summary.
+it('deletes from Check details using the saved summary when the review cannot be read', async () => {
+  jest.useFakeTimers();
+  const goBack = jest.fn();
+  const navigation = makeNavigation({getParent: () => ({goBack, reset: jest.fn()})});
+  mockApi.getRegistrationReview.mockRejectedValue(new Error('Unable to reach the server.'));
+  mockState.channelStore_verusid.registrationJobs.job = {
+    id: 'job', displayName: 'alice@', status: 'commitment_prepared', deletionKind: 'draft', createdAt: 1,
+  };
+  const view = await mount(IdentityCommitmentReview, {navigation});
+  await openDelete(view);
+  expect(deleteSheet(view).props.message).toContain('No payment was made.');
+  await confirmSheet(view);
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'draft', expect.any(Object));
+  expect(goBack).toHaveBeenCalledTimes(1);
 });
 
 it('passes the deletion kind the user confirmed and keeps a changed registration when deletion is rejected', async () => {

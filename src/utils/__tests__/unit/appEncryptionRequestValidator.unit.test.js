@@ -75,7 +75,7 @@ describe('app encryption request validator', () => {
   it('accepts an unregistered nested identity without a lookup', async () => {
     const details = new AppEncryptionRequestDetails({
       encryptResponseToAddress: recipient,
-      derivationID: CompactIAddressObject.fromAddress(toIAddress('unregistered-test-target@')),
+      secondaryDerivationID: CompactIAddressObject.fromAddress(toIAddress('unregistered-test-target@')),
     });
 
     // No request signature/system or network is needed for local syntax checks.
@@ -90,12 +90,12 @@ describe('app encryption request validator', () => {
     async address => {
       const details = new AppEncryptionRequestDetails({
         encryptResponseToAddress: recipient,
-        derivationID: CompactIAddressObject.fromAddress(address),
+        secondaryDerivationID: CompactIAddressObject.fromAddress(address),
       });
 
       await expect(
         validateAppEncryptionRequestDetails({}, details, 0),
-      ).rejects.toThrow('Invalid derivationID');
+      ).rejects.toThrow('Invalid secondaryDerivationID');
     },
   );
 });

@@ -4,10 +4,15 @@ import AcknowledgeSheet from '../../../../../components/AcknowledgeSheet';
 import {formatRegistrationAmount} from '../../../../../utils/identityRegistration/costs';
 import {useOnboardingTheme} from '../../../../../theme/onboarding';
 import {shortenNameForTitle} from '../../../../../utils/identityRegistration/shortenName';
+import {confirmableDeletionKind} from '../../../../../utils/identityRegistration/deletion';
 import {currencyLabel} from './RegistrationComponents';
 
 // One confirmation for every saved registration (PR 266 review R7, A + 2).
-// The state comes from the full saved review, never from a list summary:
+// Every saved registration can be deleted, at any stage. The state comes from
+// the full saved review when it can be read, otherwise from the list summary.
+// A missing or unknown classification gets the warning for the largest loss
+// (confirmableDeletionKind), and a summary, which does not say whether the
+// second payment can still confirm, gets the warning that it can:
 // - unpaid: nothing was paid (a draft, or a first payment that expired).
 // - paid: the first payment is spent; nothing more can leave the wallet.
 // - pending: the first payment is signed or sent but not confirmed yet.
@@ -16,19 +21,26 @@ import {currencyLabel} from './RegistrationComponents';
 const pendingCommitmentStates = ['commitment_signed', 'commitment_broadcast', 'commitment_broadcast_unknown'];
 
 export const registrationDeleteState = review => {
-  switch (review?.deletionKind) {
+  if (!review) return null;
+  switch (confirmableDeletionKind(review.deletionKind)) {
     case 'draft': return 'unpaid';
     case 'commitment':
       if (['commitment_prepared', 'commitment_expired'].includes(review.status)) return 'unpaid';
       return pendingCommitmentStates.includes(review.status) ? 'pending' : 'paid';
-    case 'registration': return review.registrationCanStillConfirm ? 'signed' : 'paid';
+    case 'registration': return review.registrationCanStillConfirm === false ? 'paid' : 'signed';
     case 'completed': return 'linkable';
     default: return null;
   }
 };
 
+// An amount that cannot be shown is left out; the warning itself still shows,
+// as upstream's does (a saved fee such as "01" fails the formatter).
+const shownAmount = amount => {
+  try { return formatRegistrationAmount(amount); } catch (_) { return null; }
+};
 const amountsText = (amounts, currencyNames) => Object.entries(amounts || {})
-  .map(([id, amount]) => `${formatRegistrationAmount(amount)} ${currencyLabel(id, currencyNames)}`);
+  .filter(([, amount]) => shownAmount(amount) != null)
+  .map(([id, amount]) => `${shownAmount(amount)} ${currencyLabel(id, currencyNames)}`);
 const blockText = height => String(height).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 
 const Row = ({label, values, danger, last, theme}) => (
@@ -44,9 +56,12 @@ const Row = ({label, values, danger, last, theme}) => (
 export const RegistrationDeleteSheet = ({review, visible, onClose, onDelete}) => {
   const theme = useOnboardingTheme();
   const state = registrationDeleteState(review);
-  const names = review?.currencyNames;
+  // A list summary has no currency names; its chain ticker names the fee.
+  const names = review?.systemId && review?.chainTicker
+    ? {[review.systemId]: review.chainTicker, ...review.currencyNames} : review?.currencyNames;
   const paidFee = review?.commitmentFee || review?.initialQuote?.commitmentFee;
-  const paid = paidFee && review?.systemId ? [`${formatRegistrationAmount(paidFee)} ${currencyLabel(review.systemId, names)}`] : [];
+  const paid = paidFee && review?.systemId && shownAmount(paidFee) != null
+    ? [`${shownAmount(paidFee)} ${currencyLabel(review.systemId, names)}`] : [];
   const atRisk = state === 'signed' ? amountsText(review.quote?.totalRequired, names) : [];
   let message = 'No payment was made. This removes the saved registration from this wallet.';
   let children = null;
@@ -60,7 +75,7 @@ export const RegistrationDeleteSheet = ({review, visible, onClose, onDelete}) =>
   } else if (state === 'linkable') {
     message = 'This removes the saved registration. The VerusID stays on the blockchain. You can still add it with Link VerusID.';
   } else if (state === 'signed') {
-    message = `If it confirms, the VerusID is created${atRisk.length ? ` and ${atRisk.join(' and ')} is spent` : ''}. Add it with Link VerusID.`;
+    message = `If it confirms, the VerusID is created${atRisk.length ? ` and ${atRisk.join(' and ')} is spent` : ''}. Add it with Link VerusID. After you delete this registration, you cannot check, retry or finish it here. Paid fees do not come back.`;
     children = <>
       <View accessibilityRole="alert" style={[styles.notice, {backgroundColor: theme.colors.dangerBackground}]}>
         <Text style={[theme.typography.labelMd, {color: theme.colors.textPrimary}]}>Delete does not stop the second payment</Text>
