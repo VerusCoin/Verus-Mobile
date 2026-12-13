@@ -24,6 +24,7 @@ import VerusIdDetailsModal from '../../../components/VerusIdDetailsModal/VerusId
 import {OnboardingThemeProvider, useOnboardingTheme} from '../../../theme/onboarding';
 import {useAuthorizationIdentities} from '../../../hooks/useAuthorizationIdentities';
 import {useGuardedAction} from '../../../hooks/useGuardedAction';
+import {fontStyle} from '../../../globals/fonts';
 import {CoinDirectory} from '../../../utils/CoinData/CoinDirectory';
 import {getAppEncryptionSessionKey} from '../../../utils/deeplink/appEncryptionSession';
 import {
@@ -895,7 +896,7 @@ function StorageRow({storage, management, first}) {
           activeOpacity={0.72}
           onPress={() => setDetailsVisible(true)}
           style={styles.rowText}>
-          <Text style={[theme.typography.titleRow, {color: theme.colors.textPrimary}]}>
+          <Text style={[theme.typography.titleRow, styles.storageName, {color: theme.colors.textPrimary}]}>
             {storage.title}
           </Text>
           {waiting ? (
@@ -989,6 +990,8 @@ const styles = StyleSheet.create({
   badge: {alignSelf: 'flex-start', marginTop: 6},
   mono: {fontSize: 15, lineHeight: 22, fontWeight: '700'},
   monoRegular: {fontWeight: '400'},
+  // Regular weight on both platforms: Android picks the weight from fontFamily.
+  storageName: fontStyle('regular'),
   emptyHint: {textAlign: 'center', marginTop: 12, paddingHorizontal: 12},
   emptyAction: {alignSelf: 'center', marginTop: 8},
   details: {marginTop: 32},

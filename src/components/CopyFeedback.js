@@ -37,6 +37,7 @@ export const CopyableText = ({children, copyValue, ...props}) => {
   return (
     <CopyFeedback copied={copied}>
       <View
+        key={canCopy && typeof children === 'string' ? 'labelled' : 'plain'}
         accessible={canCopy || undefined}
         accessibilityLabel={canCopy && typeof children === 'string' ? children : undefined}
         {...accessibilityProps}>

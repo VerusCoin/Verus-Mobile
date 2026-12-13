@@ -114,17 +114,6 @@ const RESULT_STAGES = new Set([WAITING, CONFIRMED, DELIVERED, CANCELLED, EXPIRED
 const SUBMISSION_EXPIRED =
   'The connection expired before it confirmed. Check the fee again to send it.';
 
-// The request header is plain wrapped text, so a long VerusID name would break
-// inside a word. Give way with a middle ellipsis that keeps the @, as DESIGN.md
-// does for a name on one line; the full name stays in the details and sheets.
-const HEADER_NAME_MAX = 26;
-const headerName = name => {
-  const text = String(name || '');
-  return text.length <= HEADER_NAME_MAX
-    ? text
-    : `${text.slice(0, 14)}\u2026${text.slice(-10)}`;
-};
-
 const sameIdentity = (left, right) =>
   left?.identityID === right?.identityID && left?.systemID === right?.systemID;
 
@@ -1351,13 +1340,15 @@ function AppConnectRequestContent({route, navigation}) {
           <AppButton
             // Redesign: a cancel would queue behind a sign-in that sends the
             // answer, so it waits until the sign-in has finished.
+            accessibilityLabel={activity === 'cancelling' ? 'Cancelling request' : 'Cancel'}
             disabled={activity === 'cancelling' || (busy && activity === 'signin')}
             height={56}
+            loading={activity === 'cancelling'}
             onPress={cancel}
             style={showPrimary ? styles.secondaryAction : undefined}
             themeMode={theme.mode}
             variant="secondary">
-            Cancel
+            {activity === 'cancelling' ? 'Cancelling' : 'Cancel'}
           </AppButton>
         )}
         {canLeave && stage !== 'fees' && (
@@ -1626,6 +1617,24 @@ function AppConnectRequestContent({route, navigation}) {
     binding.storageSystemID && binding.storageSystemID !== review?.systemId);
   const resultSheet = (() => {
     if (!resultStage) return null;
+    // A cancel can take many seconds: show the wait, with no action to press.
+    if (activity === 'cancelling' && loading) {
+      return {
+        mark: 'busy',
+        busyLabel: 'Cancelling request',
+        title: 'Cancelling request',
+        actions: (
+          <StatusSheetButton
+            // Own key: Android keeps this label on a reused button (Done).
+            key="cancelling"
+            accessibilityLabel="Cancelling request"
+            disabled
+            loading>
+            Cancelling
+          </StatusSheetButton>
+        ),
+      };
+    }
     const delivered = stage === DELIVERED;
     if (stage === WAITING) {
       return {
@@ -1772,7 +1781,9 @@ function AppConnectRequestContent({route, navigation}) {
             </SkeletonLoader>
           ) : compactCard ? (
             <RequestCardCompact
-              action={`wants to connect as ${headerName(app)} to`}
+              action="wants to connect as"
+              actionName={String(app || '')}
+              actionSuffix="to"
               requester={requester}
               responderName={user || 'No VerusID chosen'}
               sections={requestSections}
@@ -1784,7 +1795,8 @@ function AppConnectRequestContent({route, navigation}) {
           ) : (
             <>
               <RequestCard
-                action={`wants to connect as ${headerName(app)}`}
+                action="wants to connect as"
+                actionName={String(app || '')}
                 requester={requester}
                 sections={requestSections}
                 closeDetails={resultStage}
@@ -1828,13 +1840,15 @@ function AppConnectRequestContent({route, navigation}) {
               />
               {stage !== 'fees' && canCancel && (
                 <AppButton
+                  accessibilityLabel={activity === 'cancelling' ? 'Cancelling request' : 'Cancel'}
                   disabled={activity === 'cancelling'}
                   height={56}
+                  loading={activity === 'cancelling'}
                   onPress={cancel}
                   style={styles.secondaryAction}
                   themeMode={theme.mode}
                   variant="secondary">
-                  Cancel
+                  {activity === 'cancelling' ? 'Cancelling' : 'Cancel'}
                 </AppButton>
               )}
               {stage !== 'fees' && canLeave && (

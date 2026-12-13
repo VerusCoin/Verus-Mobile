@@ -12,12 +12,20 @@ import {
 } from '../../../../utils/deeplink/genericRequestDelivery';
 import {getSystemNameFromSystemId} from '../../../../utils/CoinData/CoinData';
 import {unixToDate} from '../../../../utils/math';
+import {
+  shortenNameParts,
+  withNameBreaks,
+} from '../../../../utils/fullyqualifiedname';
 import DeepLinkRequesterSheet from './DeepLinkRequesterSheet';
 import RequestName from './RequestName';
 import useRequestRequester from './useRequestRequester';
 
+const ACTION_NAME_INLINE_MAX = 18;
+
 const RequestCard = ({
   action,
+  actionName,
+  actionSuffix,
   caption,
   compact = false,
   requester = {},
@@ -80,6 +88,18 @@ const RequestCard = ({
   const canOpenDetails = source.verified && requesterPressable;
   const RequesterRow = canOpenDetails ? TouchableOpacity : View;
 
+  // A name this long cannot share the sentence. It gets its own line and wraps
+  // only after a dot. A part over 16 characters gets a middle ellipsis in JS;
+  // the native shrink and ellipsis do not work together on Android.
+  const longActionName =
+    !!actionName && String(actionName).length > ACTION_NAME_INLINE_MAX;
+  const displayActionName = longActionName
+    ? withNameBreaks(shortenNameParts(String(actionName)))
+    : actionName;
+  const inlineAction = [action, actionName, actionSuffix]
+    .filter(Boolean)
+    .join(' ');
+
   return (
     <View style={[styles.group, style]}>
       <View style={styles.card}>
@@ -120,14 +140,44 @@ const RequestCard = ({
         </RequesterRow>
         {compact ? (
           <View style={styles.compactActionRow}>
-            <Text style={styles.compactAction}>{action}</Text>
+            {longActionName ? (
+              <>
+                <Text style={styles.compactAction}>{action}</Text>
+                <Text
+                  accessibilityLabel={String(actionName)}
+                  style={[styles.compactAction, styles.actionNameLine]}>
+                  {displayActionName}
+                </Text>
+                {!!actionSuffix && (
+                  <Text style={styles.compactAction}>{actionSuffix}</Text>
+                )}
+              </>
+            ) : (
+              <Text style={styles.compactAction}>{inlineAction}</Text>
+            )}
             <View style={styles.chip}>
               <RequestName compact name={responderName} />
             </View>
           </View>
         ) : (
           <>
-            <Text style={styles.action}>{action}</Text>
+            <View style={styles.action}>
+              {longActionName ? (
+                <>
+                  <Text style={styles.actionText}>{action}</Text>
+                  <Text
+                    accessibilityLabel={String(actionName)}
+                    style={styles.actionText}>
+                    {displayActionName}
+                  </Text>
+                  {!!actionSuffix && (
+                    <Text style={styles.actionText}>{actionSuffix}</Text>
+                  )}
+                </>
+              ) : (
+                <Text style={styles.actionText}>{inlineAction}</Text>
+              )}
+            </View>
             {showResponder && (
               <ResponderRow
                 accessible
