@@ -16,8 +16,12 @@ import DeepLinkRequesterSheet from './DeepLinkRequesterSheet';
 import RequestName from './RequestName';
 import useRequestRequester from './useRequestRequester';
 
+const ACTION_NAME_INLINE_MAX = 18;
+
 const RequestCard = ({
   action,
+  actionName,
+  actionSuffix,
   caption,
   compact = false,
   requester = {},
@@ -80,6 +84,14 @@ const RequestCard = ({
   const canOpenDetails = source.verified && requesterPressable;
   const RequesterRow = canOpenDetails ? TouchableOpacity : View;
 
+  // A name this long cannot share the sentence: one unbroken word wider than
+  // the line is cut inside the word. It gets its own line with a middle ellipsis.
+  const longActionName =
+    !!actionName && String(actionName).length > ACTION_NAME_INLINE_MAX;
+  const inlineAction = [action, actionName, actionSuffix]
+    .filter(Boolean)
+    .join(' ');
+
   return (
     <View style={[styles.group, style]}>
       <View style={styles.card}>
@@ -120,14 +132,46 @@ const RequestCard = ({
         </RequesterRow>
         {compact ? (
           <View style={styles.compactActionRow}>
-            <Text style={styles.compactAction}>{action}</Text>
+            {longActionName ? (
+              <>
+                <Text style={styles.compactAction}>{action}</Text>
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="middle"
+                  style={[styles.compactAction, styles.actionNameLine]}>
+                  {actionName}
+                </Text>
+                {!!actionSuffix && (
+                  <Text style={styles.compactAction}>{actionSuffix}</Text>
+                )}
+              </>
+            ) : (
+              <Text style={styles.compactAction}>{inlineAction}</Text>
+            )}
             <View style={styles.chip}>
               <RequestName compact name={responderName} />
             </View>
           </View>
         ) : (
           <>
-            <Text style={styles.action}>{action}</Text>
+            <View style={styles.action}>
+              {longActionName ? (
+                <>
+                  <Text style={styles.actionText}>{action}</Text>
+                  <Text
+                    numberOfLines={1}
+                    ellipsizeMode="middle"
+                    style={styles.actionText}>
+                    {actionName}
+                  </Text>
+                  {!!actionSuffix && (
+                    <Text style={styles.actionText}>{actionSuffix}</Text>
+                  )}
+                </>
+              ) : (
+                <Text style={styles.actionText}>{inlineAction}</Text>
+              )}
+            </View>
             {showResponder && (
               <ResponderRow
                 accessible

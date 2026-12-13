@@ -153,6 +153,7 @@ const AppButton = ({
   // these small pills a real expanded target without changing their layout.
   return (
     <TouchableOpacity
+      key={props.accessibilityLabel != null || typeof children === 'string' ? 'labelled' : 'plain'}
       accessibilityLabel={props.accessibilityLabel ?? (typeof children === 'string' ? children : undefined)}
       accessibilityHint={props.accessibilityHint}
       accessibilityRole="button"

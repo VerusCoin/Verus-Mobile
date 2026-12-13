@@ -2477,7 +2477,7 @@ const GiftCardFund = props => {
               onPress={broadcast} label={createMode ? 'Slide to create and fund' : 'Slide to fund'} />
           ) : (
             <AppButton
-              accessibilityLabel={busy ? operationText : undefined}
+              accessibilityLabel={busy ? operationText || 'Verifying' : 'Verify fees and addresses'}
               accessibilityState={{
                 busy,
                 disabled:

@@ -40,9 +40,12 @@ const createRequestCardStyles = theme => StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: theme.colors.primary,
   },
-  action: {
+  actionText: {
     ...theme.typography.headlineCompact,
     color: theme.colors.textPrimary,
+  },
+  actionNameLine: {maxWidth: '100%'},
+  action: {
     borderTopWidth: 1,
     borderColor: theme.colors.borderStrong,
     padding: 16,
