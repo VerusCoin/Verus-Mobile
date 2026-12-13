@@ -23,7 +23,7 @@
     "update-verus-libs": "node tools/update-verus-libs.cjs"
   },
   "dependencies": {
-    "@bitgo/utxo-lib": "github:VerusCoin/BitGoJS#1603126ee9b19d922b76050ed5965b7bc9bd0fa7",
+    "@bitgo/utxo-lib": "github:VerusCoin/BitGoJS#344d6ce16d67200963bce97c0b0b9eded35d61c7",
     "@noble/curves": "1.9.7",
     "@noble/hashes": "1.8.0",
     "@react-native-async-storage/async-storage": "2.1.2",
@@ -124,10 +124,10 @@
     "varuint-bitcoin": "1.0.4",
     "version_compare": "0.0.3",
     "verus-pay-utils": "git+https://github.com/VerusCoin/verus-pay-utils.git",
-    "verus-typescript-primitives": "github:VerusCoin/verus-typescript-primitives#4e086099d9f0ee91e198c890a06b6caff046052e",
+    "verus-typescript-primitives": "github:VerusCoin/verus-typescript-primitives#a89f59a21f4735a9014a7a3a6c64b5d509b0d096",
     "verus-zkedid-utils": "git+https://github.com/VerusCoin/verus-zkedid-utils.git",
-    "verusd-rpc-ts-client": "github:VerusCoin/verusd-rpc-ts-client#f3dcd552d6940422e875f8f657ee3d8e2097b37b",
-    "verusid-ts-client": "github:VerusCoin/verusid-ts-client#e90be5cdabbe6a5917f0920d7c5d677161dad961",
+    "verusd-rpc-ts-client": "github:VerusCoin/verusd-rpc-ts-client#9bb548138948b2694fcf329f46bb702c0a2bae15",
+    "verusid-ts-client": "github:VerusCoin/verusid-ts-client#249b42de8da823318e8b20a4eaf515f9e8e3e68b",
     "vm-browserify": "0.0.4",
     "wif": "2.0.6",
     "react-native-pager-view": "6.7.1"
@@ -254,12 +254,12 @@
     "sjcl": "1.0.9",
     "ws@6": "6.2.4",
     "ws@7": "7.5.11",
-    "verus-typescript-primitives": "github:VerusCoin/verus-typescript-primitives#4e086099d9f0ee91e198c890a06b6caff046052e",
-    "verusd-rpc-ts-client": "github:VerusCoin/verusd-rpc-ts-client#f3dcd552d6940422e875f8f657ee3d8e2097b37b",
-    "verusid-ts-client": "github:VerusCoin/verusid-ts-client#e90be5cdabbe6a5917f0920d7c5d677161dad961",
+    "verus-typescript-primitives": "github:VerusCoin/verus-typescript-primitives#a89f59a21f4735a9014a7a3a6c64b5d509b0d096",
+    "verusd-rpc-ts-client": "github:VerusCoin/verusd-rpc-ts-client#9bb548138948b2694fcf329f46bb702c0a2bae15",
+    "verusid-ts-client": "github:VerusCoin/verusid-ts-client#249b42de8da823318e8b20a4eaf515f9e8e3e68b",
     "verus-typescript-primitives/bn.js": "5.2.3",
     "verusid-ts-client/bn.js": "5.2.3",
-    "@bitgo/utxo-lib": "github:VerusCoin/BitGoJS#1603126ee9b19d922b76050ed5965b7bc9bd0fa7"
+    "@bitgo/utxo-lib": "github:VerusCoin/BitGoJS#344d6ce16d67200963bce97c0b0b9eded35d61c7"
   },
   "jest": {
     "preset": "react-native",

@@ -131,7 +131,7 @@ test('one-stage requests use the verified signer scope and return only requested
 test.each([undefined, 19])('nested derivation uses intermediate raw bytes and secondary index %s', async secondary => {
   zGetEncryptionAddress.mockResolvedValueOnce(baseKeys).mockResolvedValueOnce(finalKeys);
   const result = await process(makeRequest({
-    derivationID: nested,
+    secondaryDerivationID: nested,
     secondaryDerivationNumber: secondary === undefined ? undefined : new BN(secondary),
   }, scope));
   expect(zGetEncryptionAddress).toHaveBeenCalledTimes(2);
@@ -154,7 +154,7 @@ test.each([undefined, 19])('nested derivation uses intermediate raw bytes and se
 test.each([false, true])('encrypted wrapper preserves correlation and final ESK permission %s', async returnESK => {
   zGetEncryptionAddress.mockResolvedValueOnce(baseKeys).mockResolvedValueOnce(finalKeys);
   const request = makeRequest({
-    derivationID: nested,
+    secondaryDerivationID: nested,
     encryptResponseToAddress: recipient,
     flags: returnESK ? AppEncryptionRequestDetails.FLAG_RETURN_ESK : new BN(0),
   });
@@ -197,7 +197,7 @@ test('encryption failure aborts without a plaintext fallback', async () => {
 
 test.each([null, {}, {...baseKeys, spendingKey: undefined}, {...baseKeys, spendingKey: 'invalid'}])('missing or malformed intermediate key aborts without a second call', async keys => {
   zGetEncryptionAddress.mockResolvedValueOnce(keys);
-  await expect(process(makeRequest({derivationID: nested}))).rejects.toThrow('Unable to derive');
+  await expect(process(makeRequest({secondaryDerivationID: nested}))).rejects.toThrow('Unable to derive');
   expect(zGetEncryptionAddress).toHaveBeenCalledTimes(1);
   expect(encryptDataBufferToDescriptor).not.toHaveBeenCalled();
 });
@@ -205,7 +205,7 @@ test.each([null, {}, {...baseKeys, spendingKey: undefined}, {...baseKeys, spendi
 test.each([1, 2])('native stage %s failure aborts without exposing native error data', async stage => {
   if (stage === 2) zGetEncryptionAddress.mockResolvedValueOnce(baseKeys);
   zGetEncryptionAddress.mockRejectedValueOnce(new Error(baseKeys.spendingKey));
-  await expect(process(makeRequest({derivationID: nested}))).rejects.toThrow('Unable to derive encryption channel keys.');
+  await expect(process(makeRequest({secondaryDerivationID: nested}))).rejects.toThrow('Unable to derive encryption channel keys.');
   expect(zGetEncryptionAddress).toHaveBeenCalledTimes(stage);
   expect(encryptDataBufferToDescriptor).not.toHaveBeenCalled();
 });
@@ -291,7 +291,7 @@ test('malformed explicit scope never falls back to the signer', async () => {
 });
 
 test.each(['profile', 'network', 'epoch', 'request', 'identity'])('changing %s discards an in-flight derivation', async change => {
-  const request = makeRequest({derivationID: nested});
+  const request = makeRequest({secondaryDerivationID: nested});
   let selected = true;
   zGetEncryptionAddress.mockImplementationOnce(async () => {
     if (change === 'profile') mockState.authentication.activeAccount = {accountHash: 'other'};
@@ -327,7 +327,7 @@ test('request changes during response encryption discard the pending response', 
 
 test('display keeps raw app and nested IDs when name lookups fail', async () => {
   const {displayProps} = await handleAppEncryptionRequestVDXFObject(makeRequest({
-    derivationID: nested, secondaryDerivationNumber: new BN(13),
+    secondaryDerivationID: nested, secondaryDerivationNumber: new BN(13),
   }, scope), null, 0);
   expect(displayProps).toMatchObject({
     appScopeID: scope.toIAddress(), appScopeFqn: scope.toIAddress(),
