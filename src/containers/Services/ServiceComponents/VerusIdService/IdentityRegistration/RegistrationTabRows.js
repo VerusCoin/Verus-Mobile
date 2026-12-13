@@ -7,6 +7,7 @@ import AppButton from '../../../../../components/AppButton';
 import {createAlert} from '../../../../../actions/actions/alert/dispatchers/alert';
 import {deleteRegistration, getRegistrationReview} from '../../../../../utils/identityRegistration';
 import {registrationNoticeState} from '../../../../../utils/identityRegistration/noticeState';
+import {confirmableDeletionKind} from '../../../../../utils/identityRegistration/deletion';
 import {VerusIdName} from '../VerusIdCard';
 import VerusIdOptionsSheet from '../VerusIdOptionsSheet';
 import {useRegistrationStyles} from './RegistrationDesign';
@@ -23,6 +24,10 @@ export const RegistrationGroupTitle = ({title, count}) => {
   </View>;
 };
 
+// A review read that does not answer in this time gives way to the list
+// summary, so a stuck read never keeps a registration from being deleted.
+export const DELETE_REVIEW_READ_LIMIT_MS = 3000;
+
 const progressRoute = jobId => ['IdentityRegistration', {screen: 'IdentityRegistrationProgress', params: {jobId}}];
 
 // The row menu and its confirmation (PR 266 review R7, A + 2). The VerusID
@@ -30,6 +35,9 @@ const progressRoute = jobId => ['IdentityRegistration', {screen: 'IdentityRegist
 // group, or the last row that leaves, must not unmount an open sheet or the
 // Delete that runs after its closing animation. Delete reads the full saved
 // review first, so the confirmation shows the real amounts and expiry block.
+// Every saved registration can be deleted, at any stage (upstream 8cec31ddc):
+// one whose review cannot be read is deleted from its list summary, with the
+// warning for its saved stage.
 export function useRegistrationRowMenu(navigation) {
   const theme = useAppTheme();
   const [menuJob, setMenuJob] = useState(null);
@@ -47,22 +55,38 @@ export function useRegistrationRowMenu(navigation) {
   const openMenu = job => { setMenuJob(job); setMenuVisible(true); };
   const askDelete = job => {
     failedStep.current = 'read';
-    return run(context => getRegistrationReview(job.id, context), review => {
+    const summary = {...job, jobId: job.id};
+    return run(async context => {
+      let timer;
+      try {
+        return await Promise.race([
+          getRegistrationReview(job.id, context),
+          new Promise(resolve => { timer = setTimeout(() => resolve(summary), DELETE_REVIEW_READ_LIMIT_MS); }),
+        ]);
+      } catch (failure) {
+        if (failure?.code === 'SESSION_CHANGED') throw failure;
+        return summary;
+      } finally {
+        clearTimeout(timer);
+      }
+    }, review => {
       setDeleteReview(review);
       setDeleteVisible(true);
     });
   };
   const confirmDelete = () => {
     const review = deleteReview;
-    if (!review?.deletionKind) return;
+    if (!review) return;
     failedStep.current = 'delete';
-    // The engine checks the kind again under the job lock, so a registration
-    // that changed after this sheet opened is kept and reported.
-    return run(context => deleteRegistration(review.jobId, review.deletionKind, context));
+    // The kind is the one whose warning was accepted. The engine checks it
+    // again as it saves, so a registration that now puts more at stake is
+    // kept and reported.
+    const kind = confirmableDeletionKind(review.deletionKind);
+    return run(context => deleteRegistration(review.jobId, kind, context));
   };
   const actions = menuJob ? [
     {key: 'progress', label: 'View progress', icon: 'format-list-checks', onPress: () => navigation.navigate(...progressRoute(menuJob.id))},
-    ...(menuJob.deletionKind ? [{key: 'delete', label: 'Delete registration', icon: 'trash-can-outline', onPress: () => askDelete(menuJob)}] : []),
+    {key: 'delete', label: 'Delete registration', icon: 'trash-can-outline', onPress: () => askDelete(menuJob)},
   ] : [];
   const sheets = <>
     <VerusIdOptionsSheet visible={menuVisible} onClose={() => setMenuVisible(false)} actions={actions}

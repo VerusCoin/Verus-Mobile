@@ -205,8 +205,11 @@ export const ConnectStatusSheet = ({
   );
 };
 
+// Own key per labelled/plain: Android keeps an old accessibilityLabel on a
+// reused native button when the next button passes none.
 export const StatusSheetButton = ({secondary, ...props}) => (
   <AppButton
+    key={props.accessibilityLabel ? 'labelled' : 'plain'}
     height={56}
     variant={secondary ? 'secondary' : 'primary'}
     style={secondary ? styles.secondaryButton : undefined}

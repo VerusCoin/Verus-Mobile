@@ -1130,11 +1130,14 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
     status === CONFIRMED ||
     ((!review || status === REVIEW) &&
       (loading || stage === 'fees' || stage === 'resume'));
+  // The fee review pauses the running operation until the user answers. That
+  // is waiting on the user, not loading, so no spinner is shown for it.
+  const showLoading = loading && !feeReview;
   return (
     <>
       <AuthorizationPage
         error={shownError}
-        refreshing={loading}
+        refreshing={showLoading}
         onRefresh={refreshProgress}
         refreshLabel="Refresh authorization"
         footer={
@@ -1142,10 +1145,10 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
             <Button
               mode="contained"
               contentStyle={styles.buttonContent}
-              loading={loading && !feeReview && !primaryAction.exit}
+              loading={showLoading && !primaryAction.exit}
               disabled={
                 !primaryAction.exit &&
-                ((loading && !feeReview) || primaryAction.disabled)
+                (showLoading || primaryAction.disabled)
               }
               onPress={primaryAction.onPress}>
               {primaryAction.label}
@@ -1382,7 +1385,7 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
                   style={registrationStyles.subtitle}>
                   {STATUS_LABELS[stage]}
                 </Text>
-                {loading && (
+                {showLoading && (
                   <ActivityIndicator
                     color={Colors.primaryColor}
                     accessibilityLabel={
