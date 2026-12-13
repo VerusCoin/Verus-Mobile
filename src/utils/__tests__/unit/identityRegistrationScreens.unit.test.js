@@ -1443,7 +1443,12 @@ it.each([
   await menuDelete(view);
   await confirmSheet(view, confirmLabel);
   expect(mockApi.deleteRegistration).toHaveBeenCalledWith('saved', deletionKind, expect.any(Object));
+  expect(mockApi.deleteRegistration).toHaveBeenCalledTimes(1);
+  expect(deleteSheet(view).props.visible).toBe(false);
   expect(mockCreateAlert).not.toHaveBeenCalled();
+  expect(mockApi.approveCommitment).not.toHaveBeenCalled();
+  expect(mockApi.approveRegistration).not.toHaveBeenCalled();
+  expect(mockApi.retryBroadcast).not.toHaveBeenCalled();
 });
 
 it.each([undefined, null, 'a-classification-from-another-version'])(
@@ -1476,14 +1481,17 @@ it('opens the delete warning from the summary when the full review never answers
   expect(mockApi.deleteRegistration).toHaveBeenCalledWith('saved', 'registration', expect.any(Object));
 });
 
-it.each([undefined, 'not-an-amount', ''])('still asks before deleting a commitment whose saved fee (%p) cannot be shown', async commitmentFee => {
+// '01' and a value past the safe range pass the summary's digit check but
+// fail the amount formatter (Codex review of this merge).
+it.each([undefined, 'not-an-amount', '', '01', '9223372036854775808'])('still asks before deleting a commitment whose saved fee (%p) cannot be shown', async commitmentFee => {
   jest.useFakeTimers();
   mockApi.getRegistrationReview.mockRejectedValue(new Error('Unable to reach the server.'));
-  const jobs = {saved: {id: 'saved', displayName: 'saved@', status: 'commitment_confirmed', deletionKind: 'commitment', commitmentFee, createdAt: 1}};
+  const jobs = {saved: {id: 'saved', displayName: 'saved@', systemId: 'chain', status: 'commitment_confirmed', deletionKind: 'commitment', commitmentFee, createdAt: 1}};
   const view = await renderRows(jobs, makeNavigation());
   await menuDelete(view);
   expect(deleteSheet(view).props.message).toContain('This payment does not come back.');
   expect(deleteSheet(view).props.message).toContain('cannot finish this registration');
+  expect(textContent(deleteSheet(view))).not.toContain('Already paid');
   await confirmSheet(view);
   expect(mockApi.deleteRegistration).toHaveBeenCalledWith('saved', 'commitment', expect.any(Object));
 });
@@ -1593,6 +1601,44 @@ it('warns from the current saved classification when the progress review on scre
   const view = await mount(IdentityRegistrationProgress);
   await openDelete(view);
   expect(textContent(deleteSheet(view))).toContain(signedWarning);
+  await confirmSheet(view, 'Delete anyway');
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'registration', expect.any(Object));
+});
+
+// The kind sent is the one whose warning was shown, even if the saved stage
+// moves on while the sheet is open or closing; the engine then refuses it.
+it('sends the kind of the warning that was shown, not a later one', async () => {
+  jest.useFakeTimers();
+  mockApi.getRegistrationReview.mockRejectedValue(new Error('Unable to reach the server.'));
+  mockApi.reconcileRegistration.mockRejectedValue(new Error('Unable to reach the server.'));
+  mockState.channelStore_verusid.registrationJobs.job = {
+    id: 'job', displayName: 'alice@', systemId: 'chain', chainTicker: 'VRSC', status: 'commitment_confirmed', deletionKind: 'commitment', commitmentFee: '10000', createdAt: 1,
+  };
+  const view = await mount(IdentityRegistrationProgress);
+  await openDelete(view);
+  expect(textContent(deleteSheet(view))).toContain('Already paid0.0001 VRSC');
+  mockState.channelStore_verusid.registrationJobs.job = {
+    ...mockState.channelStore_verusid.registrationJobs.job, status: 'registration_signed', deletionKind: 'registration',
+  };
+  await act(async () => { mockFocusListeners.forEach(listener => listener()); });
+  expect(textContent(deleteSheet(view))).not.toContain(signedWarning);
+  await confirmSheet(view);
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'commitment', expect.any(Object));
+});
+
+it('warns about a replacement second payment when the review on screen still shows the expired one', async () => {
+  jest.useFakeTimers();
+  setSavedReview({...review, status: 'registration_expired', deletionKind: 'registration', registrationCanStillConfirm: false,
+    quote: {...review.quote, totalRequired: {[review.systemId]: '10000000000'}}});
+  mockState.channelStore_verusid.registrationJobs.job = {
+    id: 'job', displayName: 'alice@', status: 'registration_signed', deletionKind: 'registration', createdAt: 1,
+  };
+  const view = await mount(IdentityRegistrationProgress);
+  await openDelete(view);
+  const text = textContent(deleteSheet(view));
+  expect(text).toContain(signedWarning);
+  // The expired payment's amount is not shown as the one at risk.
+  expect(text).not.toContain('Can still be paid100 VRSC');
   await confirmSheet(view, 'Delete anyway');
   expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'registration', expect.any(Object));
 });

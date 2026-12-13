@@ -33,8 +33,14 @@ export const registrationDeleteState = review => {
   }
 };
 
+// An amount that cannot be shown is left out; the warning itself still shows,
+// as upstream's does (a saved fee such as "01" fails the formatter).
+const shownAmount = amount => {
+  try { return formatRegistrationAmount(amount); } catch (_) { return null; }
+};
 const amountsText = (amounts, currencyNames) => Object.entries(amounts || {})
-  .map(([id, amount]) => `${formatRegistrationAmount(amount)} ${currencyLabel(id, currencyNames)}`);
+  .filter(([, amount]) => shownAmount(amount) != null)
+  .map(([id, amount]) => `${shownAmount(amount)} ${currencyLabel(id, currencyNames)}`);
 const blockText = height => String(height).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 
 const Row = ({label, values, danger, last, theme}) => (
@@ -50,9 +56,12 @@ const Row = ({label, values, danger, last, theme}) => (
 export const RegistrationDeleteSheet = ({review, visible, onClose, onDelete}) => {
   const theme = useOnboardingTheme();
   const state = registrationDeleteState(review);
-  const names = review?.currencyNames;
+  // A list summary has no currency names; its chain ticker names the fee.
+  const names = review?.systemId && review?.chainTicker
+    ? {[review.systemId]: review.chainTicker, ...review.currencyNames} : review?.currencyNames;
   const paidFee = review?.commitmentFee || review?.initialQuote?.commitmentFee;
-  const paid = paidFee && review?.systemId ? [`${formatRegistrationAmount(paidFee)} ${currencyLabel(review.systemId, names)}`] : [];
+  const paid = paidFee && review?.systemId && shownAmount(paidFee) != null
+    ? [`${shownAmount(paidFee)} ${currencyLabel(review.systemId, names)}`] : [];
   const atRisk = state === 'signed' ? amountsText(review.quote?.totalRequired, names) : [];
   let message = 'No payment was made. This removes the saved registration from this wallet.';
   let children = null;
