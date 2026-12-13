@@ -685,8 +685,11 @@ const styles = StyleSheet.create({
 
 // The route without a request: the card that slides out after a request ends,
 // or a route that stayed after its request ended. It processes nothing, so it
-// never shows "Unsupported request". A route that stays focused leaves.
-const DeepLinkEnded = ({navigation}) => {
+// never shows "Unsupported request". A route that stays focused leaves; a route
+// the app is removing (`removingRef`) does not, because the stack may still
+// list it as focused while the action that removes it, such as the hand-over to
+// AppAuthorizationRequestInfo by replace, opens the next screen.
+const DeepLinkEnded = ({navigation, removingRef}) => {
   const signedIn = useSelector(state => state.authentication.signedIn);
   const hasAccounts = useSelector(
     state => state.authentication.accounts.length > 0,
@@ -695,8 +698,9 @@ const DeepLinkEnded = ({navigation}) => {
 
   useFocusEffect(
     useCallback(() => {
+      if (removingRef.current) return;
       exitRequest(navigation, signedIn, hasAccounts);
-    }, [hasAccounts, navigation, signedIn]),
+    }, [hasAccounts, navigation, removingRef, signedIn]),
   );
 
   return <View style={[styles.root, {backgroundColor: theme.colors.background}]} />;
@@ -705,7 +709,20 @@ const DeepLinkEnded = ({navigation}) => {
 const DeepLink = props => {
   const requestId = useSelector(state => state.deeplink.requestId);
   const hasRequest = useSelector(state => state.deeplink.id != null);
-  if (!hasRequest) return <DeepLinkEnded navigation={props.navigation} />;
+  // Set only for the hand-over by replace (AppAuthorizationRequestInfo). Only
+  // this route's own listeners can veto a replace of it, and they never do, so
+  // the route is certain to leave. A reset or navigate may be vetoed by another
+  // screen and leave this route in the stack, so those keep the ended state's
+  // exit to Home when the route is focused again.
+  const removingRef = useRef(false);
+  useEffect(() => props.navigation.addListener('beforeRemove', event => {
+    if (event.data.action.type === 'REPLACE') {
+      removingRef.current = true;
+    }
+  }), [props.navigation]);
+  if (!hasRequest) {
+    return <DeepLinkEnded navigation={props.navigation} removingRef={removingRef} />;
+  }
   return <DeepLinkSession key={requestId} {...props} />;
 };
 export default DeepLink;
