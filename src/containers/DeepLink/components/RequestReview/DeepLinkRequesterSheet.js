@@ -12,6 +12,7 @@ import RequestName from './RequestName';
 const DeepLinkRequesterSheet = ({
   visible,
   onClose,
+  onClosed,
   requesterName,
   requesterAddress,
   verified,
@@ -112,6 +113,7 @@ const DeepLinkRequesterSheet = ({
     <DeepLinkRequestSheetScaffold
       visible={visible}
       onClose={onClose}
+      onClosed={onClosed}
       maxHeight="78%"
       title={<RequestName name={requesterName} />}
       headerAccessory={verified ? <StatusBadge label="Verified" tone="success" /> : undefined}>

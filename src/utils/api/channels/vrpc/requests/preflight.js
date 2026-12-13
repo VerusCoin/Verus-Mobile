@@ -6,7 +6,7 @@ import { Transaction, networks, smarttxs } from "@bitgo/utxo-lib";
 import { calculateCurrencyTransferFee } from "./calculateCurrencyTransferFee";
 import { getInfo } from "./getInfo";
 import { fundRawTransaction } from "./fundRawTransaction";
-import { getAddressUtxos, getSpendableUtxos } from "./getAddressUtxos";
+import { getSpendableUtxos, getUsedUtxos, getSignedFundingUtxos } from "./getAddressUtxos";
 import { getCurrency, getIdentity } from "../../verusid/callCreators";
 import { getSystemNameFromSystemId } from "../../../../CoinData/CoinData";
 import { estimateConversion } from "./estimateConversion";
@@ -29,7 +29,7 @@ import {
   validateBurnChangePriceTransferOutput,
 } from "./createBurnChangePriceTransaction";
 import {
-  validateCurrencyTransferSpendDeltas,
+  validateCurrencyTransferSpend,
 } from "./validateCurrencyTransferSpend";
 const { createUnfundedCurrencyTransfer, validateCurrencyTransferIntent, validateFundedCurrencyTransfer } = smarttxs
 
@@ -536,7 +536,10 @@ export const preflightCurrencyTransfer = async (coinObj, channelId, activeUser, 
       }
     }
 
-    const utxoList = await getSpendableUtxos(systemId, currency, [source]);
+    // Budget only fees present in the approved transfer. Plain payments have none.
+    const plannedOutput = Transaction.fromHex(unfundedTxHex, networks.verus).outs[0];
+    const transferFees = smarttxs.unpackOutput(plannedOutput, systemId, false, true).fees;
+    const utxoList = await getSpendableUtxos(systemId, [currency, _feecurrency], [source]);
 
     const fundRes = await fundRawTransaction(
       systemId,
@@ -553,44 +556,32 @@ export const preflightCurrencyTransfer = async (coinObj, channelId, activeUser, 
 
     if (fundRes.error) throw new Error(fundRes.error.message);
 
+    // Amounts are read from the same script and satoshis that are signed.
+    const inputs = getSignedFundingUtxos(
+      systemId,
+      getUsedUtxos(fundRes.result.hex, utxoList),
+      source,
+      // Ordinary sends accept every output the candidate filter accepts.
+      {anySpendableOutput: true},
+    );
     const validation = validateFundedCurrencyTransfer(
       systemId,
       fundRes.result.hex,
       unfundedTxHex,
       source,
       networks.verus,
-      utxoList,
+      inputs,
     );
-
-    const deltas = new Map();
-
     if (!validation.valid) throw new Error(validation.message);
-    else {
-      for (const key in validation.sent) {
-        if (deltas.has(key)) deltas.set(key, deltas.get(key).minus(BigNumber(validation.sent[key])))
-        else deltas.set(key, BigNumber(validation.sent[key]).multipliedBy(BigNumber(-1)))
-      }
 
-      for (const key in validation.fees) {
-        if (deltas.has(key)) deltas.set(key, deltas.get(key).minus(BigNumber(validation.fees[key])))
-        else deltas.set(key, BigNumber(validation.fees[key]).multipliedBy(BigNumber(-1)))
-      }
-    };
-
-    validateCurrencyTransferSpendDeltas({
+    const deltas = validateCurrencyTransferSpend({
+      validation,
       currency,
-      deltas,
-      feeCurrency: feecurrency,
+      satoshis: output.satoshis,
       systemId,
+      transferFees,
+      parentFee: coinsToSats(BigNumber(parentTransactionFee)),
     });
-
-    Object.keys(validation.fees).forEach((key) => {
-      const value = BigNumber(validation.fees[key]);
-
-      if (((feecurrency != null && key !== feecurrency) || (feecurrency == null && key !== systemId)) && value.isGreaterThan(0)) {
-        throw new Error("Can only spend fee in fee currency (if specified) or system currency.")
-      }
-    })
 
     // The intent check binds both bridge fee legs to the candidate. Funding
     // validation supplies the total actually paid, including the parent fee.
@@ -610,24 +601,6 @@ export const preflightCurrencyTransfer = async (coinObj, channelId, activeUser, 
         network,
       };
     }
-
-    const preflightTx = Transaction.fromHex(fundRes.result.hex, networks.verus);
-
-    const inputs = []
-
-    preflightTx.ins.forEach((input) => {
-      const inHash = input.hash.reverse().toString('hex')
-      const prevoutIndex = utxoList.findIndex(
-        x =>
-          x.txid === inHash &&
-          x.outputIndex === input.index,
-      );
-
-      if (prevoutIndex < 0) throw new Error("Cannot find input " + inHash)
-      else {
-        inputs.push(utxoList[prevoutIndex])
-      }
-    })
 
     let conversionEstimate;
 

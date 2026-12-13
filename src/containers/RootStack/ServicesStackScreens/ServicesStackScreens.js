@@ -13,6 +13,7 @@ import {useAppTheme} from '../../../theme/app';
 import AddressBook from '../../Services/AddressBook/AddressBook';
 import SignedInVerusIdDetails from '../../Services/ServiceComponents/VerusIdService/SignedInVerusIdDetails';
 import {
+  CONNECTED_APPS_SERVICE_ID,
   GIFT_CARD_SERVICE_ID,
   VERUSID_SERVICE_ID,
 } from '../../../utils/constants/services';
@@ -46,8 +47,10 @@ const ServicesStackScreens = () => {
         component={Service}
         options={({route}) => ({
           title: '',
+          // Connected Apps owns its app/category navigation and headers.
           headerShown:
-            route.params?.service === GIFT_CARD_SERVICE_ID
+            route.params?.service === GIFT_CARD_SERVICE_ID ||
+            route.params?.service === CONNECTED_APPS_SERVICE_ID
               ? false
               : route.params?.service !== VERUSID_SERVICE_ID,
         })}

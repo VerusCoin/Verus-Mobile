@@ -1,6 +1,6 @@
 import { AUTHENTICATION_REQUEST_VDXF_KEY, GenericRequest, IDENTITY_UPDATE_REQUEST_VDXF_KEY, PROVISION_IDENTITY_DETAILS_VDXF_KEY,
   VERUSPAY_INVOICE_DETAILS_VDXF_KEY, VerusPayInvoiceDetailsOrdinalVDXFObject, APP_ENCRYPTION_REQUEST_VDXF_KEY, CREATE_WALLET_BACKUP_DETAILS_VDXF_KEY, SPENDABLE_KEY_DETAILS_VDXF_KEY, SpendableKeyDetailsOrdinalVDXFObject,
-  USER_DATA_REQUEST_VDXF_KEY, DATA_PACKET_REQUEST_VDXF_KEY,
+  USER_DATA_REQUEST_VDXF_KEY, DATA_PACKET_REQUEST_VDXF_KEY, APP_AUTHORIZATION_REQUEST_VDXF_KEY,
   CreateWalletBackupDetailsOrdinalVDXFObject} from "verus-typescript-primitives"
 import { validateAuthenticationRequestVDXFObject } from "./authenticationRequestValidator";
 import { validateIdentityUpdateRequestVDXFObject } from "./identityUpdateRequestValidator";
@@ -17,6 +17,7 @@ import {
   GENERIC_REQUEST_REJECTION_CODES,
 } from '../genericRequestRejection';
 import {createDelegatedSignerAccountError} from '../delegatedSignerGate';
+import { validateAppAuthorizationRequestVDXFObject } from './appAuthorizationRequestValidator';
 import { VerusIdInterface } from "verusid-ts-client";
 
 /**
@@ -37,6 +38,7 @@ export const isRequestRequiredSignature = (request) => {
 
 export const getValidatorForDetail = (detailKey) => {
   const detailValidators = {
+    [APP_AUTHORIZATION_REQUEST_VDXF_KEY.vdxfid]: validateAppAuthorizationRequestVDXFObject,
     [AUTHENTICATION_REQUEST_VDXF_KEY.vdxfid]: validateAuthenticationRequestVDXFObject,
     [IDENTITY_UPDATE_REQUEST_VDXF_KEY.vdxfid]: validateIdentityUpdateRequestVDXFObject,
     [PROVISION_IDENTITY_DETAILS_VDXF_KEY.vdxfid]: validateProvisionIdentityDetailsVDXFObject,
@@ -64,7 +66,7 @@ export const getValidatorForDetail = (detailKey) => {
  * @param {any} coinObj
  * @param {GenericRequest} request
  */
-export const validateGenericRequest = async (request) => {
+export const validateGenericRequest = async (request, context = {}) => {
   if (!request.isSigned() && (isRequestRequiredSignature(request) || request.hasAppOrDelegatorID())) {
     throw createGenericRequestRejectionError(
       GENERIC_REQUEST_REJECTION_CODES.INVALID,
@@ -94,11 +96,12 @@ export const validateGenericRequest = async (request) => {
 
   if (request.isSigned()) {
     try {
-      await assertSignedRequestAuthorization(request);
+      await assertSignedRequestAuthorization(request, context);
     } catch (error) {
       // Keep the redesign's wallet-switch and rejection UI. Authorization stays
       // wholly upstream; only its error is translated after it refuses access.
       if (request.hasAppOrDelegatorID() && (
+        error.message === 'The active profile must fully control the identity signing threshold.' ||
         error.message === 'The active profile must fully control the identity signing threshold. Delegate authorization is unsupported.' ||
         error.message === 'The active profile must fully control every signing authority at the request signing height.' ||
         error.message === 'The active profile cannot use the required identity signing keys.'

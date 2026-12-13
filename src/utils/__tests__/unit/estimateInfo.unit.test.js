@@ -91,6 +91,27 @@ describe('Amount step glyph', () => {
   });
 });
 
+describe('Amount step receive icon', () => {
+  const logo = props => mount(
+    <AmountEstimate
+      estimateLoading={false}
+      estimatedOutput={200}
+      priceImpact={{impact: null, level: 'none'}}
+      target={target}
+      {...props}
+    />,
+  ).root.findByType('AssetCoinLogo').props;
+
+  // A send to Ethereum: the funds arrive there, so the badge is Ethereum.
+  it('shows the badge of the network where the funds arrive', () => {
+    expect(logo({receiveBadge: 'ETH'}).badgeTicker).toBe('ETH');
+  });
+
+  it('keeps the badge of the coin when the funds stay on its network', () => {
+    expect(logo({}).badgeTicker).toBeUndefined();
+  });
+});
+
 describe('TransferNode glyph', () => {
   const node = props => mount(
     <TransferNode amount="≈ 5.34" copyValue="5.34" label="You receive" ticker="DAI" {...props} />,

@@ -1,4 +1,4 @@
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {TouchableOpacity, View} from 'react-native';
 import {Text} from 'react-native-paper';
 import {Check, ChevronDown, ChevronRight} from 'lucide-react-native';
@@ -26,6 +26,9 @@ const RequestCard = ({
   responderWord = 'as',
   showResponder = false,
   onPressResponder,
+  closeDetails = false,
+  requesterPressable = true,
+  onDetailsOpenChange,
   style,
 }) => {
   const theme = useOnboardingTheme();
@@ -34,6 +37,14 @@ const RequestCard = ({
   const rowHeight = useButtonHeight('primary', compact ? 48 : 56);
   const [detailsVisible, setDetailsVisible] = useState(false);
   const [responderWraps, setResponderWraps] = useState(false);
+  // Optional: the caller closes the details sheet, e.g. when a result sheet opens.
+  useEffect(() => {
+    if (closeDetails) setDetailsVisible(false);
+  }, [closeDetails]);
+  const openDetails = () => {
+    onDetailsOpenChange?.(true);
+    setDetailsVisible(true);
+  };
   const source = useRequestRequester(requester);
   const request = requester.request;
   const delivery = getGenericRequestDeliveryInfo(request);
@@ -66,7 +77,8 @@ const RequestCard = ({
   ];
   const requesterLabel = source.verified ? source.name : 'Unsigned request';
   const ResponderRow = onPressResponder ? TouchableOpacity : View;
-  const RequesterRow = source.verified ? TouchableOpacity : View;
+  const canOpenDetails = source.verified && requesterPressable;
+  const RequesterRow = canOpenDetails ? TouchableOpacity : View;
 
   return (
     <View style={[styles.group, style]}>
@@ -76,11 +88,11 @@ const RequestCard = ({
           accessibilityLabel={source.verified
             ? `Request from ${requesterLabel}, verified`
             : 'Unsigned request'}
-          accessibilityRole={source.verified ? 'button' : undefined}
-          accessibilityHint={source.verified
+          accessibilityRole={canOpenDetails ? 'button' : undefined}
+          accessibilityHint={canOpenDetails
             ? 'View requester and request details'
             : undefined}
-          onPress={source.verified ? () => setDetailsVisible(true) : undefined}
+          onPress={canOpenDetails ? openDetails : undefined}
           hitSlop={getButtonHitSlop(rowHeight)}
           style={[
             styles.requester,
@@ -102,7 +114,7 @@ const RequestCard = ({
               </>
             ) : <Text style={styles.nameSecondary}>Unsigned request</Text>}
           </Text>
-          {source.verified && (
+          {canOpenDetails && (
             <ChevronRight size={22} color={theme.colors.textSecondary} />
           )}
         </RequesterRow>
@@ -162,6 +174,7 @@ const RequestCard = ({
       <DeepLinkRequesterSheet
         visible={detailsVisible}
         onClose={() => setDetailsVisible(false)}
+        onClosed={() => onDetailsOpenChange?.(false)}
         requesterName={requesterLabel}
         requesterAddress={source.address}
         verified={source.verified}

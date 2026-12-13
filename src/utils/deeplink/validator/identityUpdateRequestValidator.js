@@ -1,6 +1,7 @@
 import {MIN_IDENTITY_UPDATE_EXPIRY_DELTA} from 'verusid-ts-client';
 import { GenericRequest, IdentityUpdateRequestOrdinalVDXFObject } from "verus-typescript-primitives";
 import {createGenericRequestRejectionError, GENERIC_REQUEST_REJECTION_CODES} from '../genericRequestRejection';
+import {assertNoAppAuthorizationCredentials} from '../../appAuthorization/requestPolicy';
 
 export const assertIdentityUpdateRequestConstraints = (details, {
   systemId, isTestnet, height, chainId,
@@ -48,4 +49,6 @@ export const validateIdentityUpdateRequestVDXFObject = (request, detailIndex) =>
     throw createGenericRequestRejectionError(GENERIC_REQUEST_REJECTION_CODES.IDENTITY_UPDATE_REFUSED,
       'Invalid identity update request details.');
   }
+
+  assertNoAppAuthorizationCredentials(detailsObject.data);
 }

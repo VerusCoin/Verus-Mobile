@@ -529,6 +529,10 @@ class ProfileSettings extends Component {
       this.props.activeAccount.hideSeedWarnings ||
       this.props.showHideSeedCorruptionSetting;
 
+    // Set by the app authorization screen when the wallet needs its Z seed first.
+    const authorizationJobId =
+      this.props.authorizationJobId ?? this.props.route?.params?.authorizationJobId;
+
     return (
       <SettingsScreen testID="settings.profile">
         <Portal>
@@ -551,6 +555,22 @@ class ProfileSettings extends Component {
           subtitle={this.props.testAccount ? 'Testnet wallet' : null}
           walletAvatar={this.props.activeAccount.walletAvatar}
         />
+        {authorizationJobId ? (
+          <SettingsSection title="App authorization">
+            <SettingsRow
+              accessibilityRole="button"
+              description="Your progress is saved. After setting up your Z seed, restart the wallet and continue from Activity."
+              descriptionNumberOfLines={0}
+              icon="link-variant"
+              last
+              onPress={() => this.props.navigation.navigate('DeepLink', {
+                screen: 'AppAuthorizationRequestInfo',
+                params: {jobId: authorizationJobId},
+              })}
+              title="Return to app authorization"
+            />
+          </SettingsSection>
+        ) : null}
         {this.props.testAccount ? (
           <SettingsSection title="Wallet information">
             <SettingsNotice

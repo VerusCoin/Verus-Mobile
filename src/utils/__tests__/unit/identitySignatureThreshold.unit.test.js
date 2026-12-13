@@ -39,7 +39,12 @@ jest.mock('../../clipboard/clipboard', () => ({copyToClipboard: jest.fn()}));
 // GenericRequestHome owns the request session. Its detail handlers read the
 // network, so they are stubbed; the identity update review stays real.
 jest.mock('../../../store', () => ({__esModule: true, default: {getState: () => mockState, subscribe: () => () => {}, dispatch: jest.fn()}}));
-jest.mock('verusid-ts-client', () => ({primitives: require('verus-typescript-primitives')}));
+jest.mock('verusid-ts-client', () => ({
+  primitives: require('verus-typescript-primitives'),
+  // GenericRequestHome routes storage-ID sign-ins to the delegated completion screen.
+  requestsStorageIdentities: (...args) =>
+    jest.requireActual('verusid-ts-client/lib/requests/validation').requestsStorageIdentities(...args),
+}));
 jest.mock('lottie-react-native', () => 'LottieView');
 jest.mock('../../../containers/DeepLink/GenericRequestLoading', () => ({
   __esModule: true, default: 'GenericRequestLoading', GENERIC_REQUEST_LOADING_STEPS: {},

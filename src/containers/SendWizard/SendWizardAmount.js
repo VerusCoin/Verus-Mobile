@@ -752,6 +752,8 @@ const SendWizardAmount = () => {
             onOpenEstimateInfo={target.isConversion && !preconvert
               ? () => setEstimateInfoOpen(true) : undefined}
             priceImpact={priceImpact}
+            // The funds arrive on Ethereum: not the Verus badge of the source coin.
+            receiveBadge={ethereumExport ? 'ETH' : undefined}
             showDetails={validAmount && !emptyAmount && showPriceRouteChip}
             target={target}
             // The name only with an estimate: the route chosen once the

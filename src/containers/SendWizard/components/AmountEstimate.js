@@ -27,6 +27,8 @@ import {
 // still opens "Price and route" (orchestrator 2026-11-22).
 // The receive row is 60 points high and the glyph sits at 33..49 in it, below
 // centre. A 44-point target inside the row, clear of "Est. slippage", is 16..60.
+// `receiveBadge` replaces the badge of the Verus-side coin when the funds
+// arrive on another network: "ETH" for a send to Ethereum.
 const GLYPH_HIT_SLOP = {top: 17, bottom: 11, left: 14, right: 14};
 
 const AmountEstimate = ({
@@ -38,6 +40,7 @@ const AmountEstimate = ({
   onOpenDetails,
   onOpenEstimateInfo,
   priceImpact,
+  receiveBadge,
   showDetails,
   target,
   via = null,
@@ -87,7 +90,7 @@ const AmountEstimate = ({
         <>
           <View style={styles.receiveRow}>
             <View style={styles.receiveLogo}>
-              <AssetCoinLogo coinId={target.coinId || target.id} size={32} />
+              <AssetCoinLogo badgeTicker={receiveBadge} coinId={target.coinId || target.id} size={32} />
             </View>
             <View style={[styles.nameColumn, showInfo && styles.nameColumnInfo]}>
               <Text

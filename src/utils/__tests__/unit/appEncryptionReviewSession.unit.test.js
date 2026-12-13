@@ -38,12 +38,16 @@ jest.mock('../../../../env', () => ({VERUSID_NETWORK_DEFAULT: 'VRSC'}));
 jest.mock('../../deeplink/handlers/appEncryptionRequestHandler', () => ({processAppEncryptionRequest: (...args) => mockProcess(...args)}));
 jest.mock('../../deeplink/genericResponse/ensureGenericResponseSigner', () => ({ensureGenericResponseSigner: jest.fn()}));
 jest.mock('../../fullyqualifiedname', () => ({convertFqnToDisplayFormat: value => value}));
-jest.mock('verus-typescript-primitives', () => ({...jest.requireActual('verus-typescript-primitives'), GenericResponse: class {
+// verusid-ts-client reads the response flag constants when it loads.
+jest.mock('verus-typescript-primitives', () => ({...jest.requireActual('verus-typescript-primitives'), GenericResponse: Object.assign(class {
   constructor(envelope = {}) { this.details = envelope.details || []; }
   fromBuffer(bytes) { this.details = JSON.parse(bytes.toString()); }
   toBuffer() { return Buffer.from(JSON.stringify(this.details)); }
   setFlags() {}
-}}));
+}, {
+  FLAG_HAS_REQUEST_HASH: jest.requireActual('verus-typescript-primitives').GenericResponse.FLAG_HAS_REQUEST_HASH,
+  FLAG_HAS_HANDLED_BY: jest.requireActual('verus-typescript-primitives').GenericResponse.FLAG_HAS_HANDLED_BY,
+})}));
 
 const React = require('react');
 const {act, create} = require('react-test-renderer');
@@ -152,6 +156,23 @@ it('shows the app scope, primary index, selected user and response recipient', a
   expect(content).not.toContain('Your signing identity');
 });
 
+it('attributes the request to D on behalf of A while the signer action still opens D', async () => {
+  props = {
+    ...props,
+    appOrDelegatorID: 'iScope',
+    appOrDelegatorFqn: 'scope@',
+  };
+  // The redesigned card names the delegator only for a request that carries one.
+  props.request.hasAppOrDelegatorID = () => true;
+  const view = await mount();
+  expect(text(view)).toContain('requester@ on behalf of scope@');
+  const signerRow = button(view, 'Request from requester@ on behalf of scope@, verified');
+  expect(signerRow).toBeDefined();
+  await act(async () => onPressOf(signerRow)());
+  expect(mockGetIdentity).toHaveBeenCalledWith(systemID, 'iSigner');
+  expect(text(view)).toContain('iScope');
+});
+
 it('shows an unregistered nested identity and its independent index', async () => {
   props = {...props, hasDerivationID: true, derivationIdentityID: 'iUnregistered', secondaryDerivationNumber: 0};
   const view = await mount();
@@ -164,6 +185,7 @@ it('shows an unregistered nested identity and its independent index', async () =
 // command on purpose, so no daemon command is left to check.
 it('uses the canonical PBaaS signer system for identity lookup', async () => {
   props = {...props, signerSystemID: otherSystemID, signerSystemName: 'Other Chain'};
+  mockLoadIds.mockResolvedValue({linked_ids: {OTHER: {[userID]: 'user@'}}});
   const view = await mount();
   expect(text(view)).toContain('Other Chain');
   await act(async () => onPressOf(button(view, 'Request from requester@, verified'))());
@@ -190,6 +212,7 @@ it('filters the picker and auto-selects only the required identity', async () =>
 });
 
 it('auto-selects a required system outside the default chain and passes it through approval', async () => {
+  props.signerSystemID = otherSystemID;
   props.request = constrainedRequest([[RecipientConstraint.REQUIRED_SYSTEM, otherSystemID]]);
   mockLoadIds.mockResolvedValue({linked_ids: {
     VRSC: {[userID]: 'default-user@'}, OTHER: {[userID]: 'other-chain-user@'},
@@ -201,6 +224,17 @@ it('auto-selects a required system outside the default chain and passes it throu
   expect(mockProcess.mock.calls[0][0]).toMatchObject({
     responseSignerID: userID, responseSignerSystemID: otherSystemID,
   });
+});
+
+it('omits a linked copy of the same identity on a different system', async () => {
+  mockLoadIds.mockResolvedValue({linked_ids: {
+    VRSC: {[userID]: 'native-user@'}, OTHER: {[userID]: 'imported-user@'},
+  }});
+  const view = await mount();
+  expect(button(view, 'Respond as native-user@')).toBeDefined();
+  act(() => onPressOf(button(view, 'Respond as native-user@'))());
+  expect(text(view)).toContain('native-user@');
+  expect(text(view)).not.toContain('imported-user@');
 });
 
 it('filters parent constraints using the current immediate parent on the selected system', async () => {
@@ -250,15 +284,42 @@ it('invalidates a retained approval when the selected identity is no longer elig
   const approve = onPressOf(button(view, APPROVE));
   mockLoadIds.mockResolvedValue({linked_ids: {}});
   mockState.services.stored[VERUSID_SERVICE_ID] = {updated: true};
-  // A retained approval callback cannot bypass eligibility refresh before render.
-  await act(async () => approve());
-  expect(mockProcess).not.toHaveBeenCalled();
-  expect(props.next).not.toHaveBeenCalled();
+  // A rewritten service ciphertext alone does not invalidate approval (see the
+  // replay bookkeeping test); only the linked identities reloaded after it do.
   await update(view);
   await act(async () => approve());
   expect(mockProcess).not.toHaveBeenCalled();
   expect(props.next).not.toHaveBeenCalled();
   expect(button(view, APPROVE)).toBeUndefined();
+});
+
+it('keeps approval and its result when replay bookkeeping rewrites the shared encrypted service', async () => {
+  const processing = deferred();
+  mockProcess.mockReturnValueOnce(processing.promise);
+  const view = await mount();
+  let pending;
+  await act(async () => { pending = onPressOf(button(view, APPROVE))(); });
+
+  // Reserving the delegated step changes service ciphertext, not linked IDs.
+  mockState.services.stored[VERUSID_SERVICE_ID] = {delegatedReceipt: 'new ciphertext'};
+  expect(mockProcess.mock.calls[0][0].assertActive).not.toThrow();
+  await update(view);
+  expect(mockProcess.mock.calls[0][0].assertActive).not.toThrow();
+  await act(async () => {
+    processing.resolve({
+      responseDetail: {encryptedData: 'frozen ciphertext'},
+      encryptedDescriptorJson: {objectdata: 'frozen ciphertext'},
+    });
+    await pending;
+  });
+
+  expect(mockAlert).not.toHaveBeenCalled();
+  expect(props.next).toHaveBeenCalledTimes(1);
+  expect(props.next).toHaveBeenCalledWith(
+    expect.objectContaining({details: [{encryptedData: 'frozen ciphertext'}]}), [0],
+    {autoDeliverOnComplete: true, responseIdentityName: 'other@'},
+  );
+  expect(mockProcess).toHaveBeenCalledTimes(1);
 });
 
 it('keeps the response private until the approval completes and prevents duplicate approval', async () => {

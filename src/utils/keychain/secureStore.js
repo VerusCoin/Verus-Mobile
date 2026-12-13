@@ -42,6 +42,18 @@ const SECURE_STORE_TRANSITION_ERROR = 'SECURE_STORE_TRANSITION_FAILED';
 const SECURE_STORE_ENCRYPTION_STATE_ERROR =
   'SECURE_STORE_ENCRYPTION_STATE_MISMATCH';
 
+let discardedPendingRequestsNotice = false;
+
+/**
+ * Returns true once after startup removed pending requests that could not be
+ * decrypted on this device, so UI can tell the user.
+ */
+export const consumeDiscardedPendingRequestsNotice = () => {
+  const discarded = discardedPendingRequestsNotice;
+  discardedPendingRequestsNotice = false;
+  return discarded;
+};
+
 const isJsonObject = value =>
   value != null && typeof value === 'object' && !Array.isArray(value);
 
@@ -208,8 +220,8 @@ class SecureStore {
       }
     } else if (payload.operation === TRANSITION_CYCLE_CREDENTIAL) {
       if (
-        payload.sourceEncrypted !== true ||
-        payload.targetEncrypted !== true ||
+        typeof payload.sourceEncrypted !== 'boolean' ||
+        payload.targetEncrypted !== payload.sourceEncrypted ||
         typeof payload.oldCredential !== 'string' ||
         payload.oldCredential.length === 0 ||
         typeof payload.newCredential !== 'string' ||
@@ -359,7 +371,11 @@ class SecureStore {
     if (journal.targetEncrypted) {
       if (encryptedValue.decrypted) {
         this.validatePlaintextForKey(key, encryptedValue.value);
-        return value;
+        if (key !== DEEPLINK_STORAGE_INTERNAL_KEY) return value;
+
+        // Refresh the pending ciphertext when enabling encryption so a prior
+        // decryption snapshot cannot match the new store.
+        value = encryptedValue.value;
       }
 
       if (journal.operation !== TRANSITION_ENCRYPT) {
@@ -478,7 +494,9 @@ class SecureStore {
       const currentDigest = storageValueDigest(value);
       if (currentDigest === record.targetDigest) {
         this.validatePlaintextForKey(key, value);
-        updates.push([key, value]);
+        // An older version may have stopped after writing this plaintext.
+        // Leave it in place until the journal commits, then migrate it below.
+        if (key !== DEEPLINK_STORAGE_INTERNAL_KEY) updates.push([key, value]);
         continue;
       }
 
@@ -503,7 +521,12 @@ class SecureStore {
         );
       }
       this.validatePlaintextForKey(key, decryptedValue.value);
-      updates.push([key, decryptedValue.value]);
+      // Pending requests can contain spendable gifts, even with wallet-wide
+      // encryption disabled. Keep their authenticated ciphertext intact.
+      updates.push([
+        key,
+        key === DEEPLINK_STORAGE_INTERNAL_KEY ? value : decryptedValue.value,
+      ]);
     }
 
     const latestFlags = await this.loadStoredFlagsUnlocked();
@@ -516,6 +539,7 @@ class SecureStore {
     await this.writeAndVerifyUnlocked(updates);
     this.flags = targetFlags;
     await AsyncStorage.removeItem(SECURE_STORE_TRANSITION_STORAGE_KEY);
+    await this.migrateLegacyPlaintextJsonKey(DEEPLINK_STORAGE_INTERNAL_KEY);
   }
 
   async createDecryptionSnapshotUnlocked() {
@@ -548,7 +572,15 @@ class SecureStore {
   }
 
   async recoverCredentialCycleUnlocked(journal) {
-    const storage = await AsyncStorage.multiGet(this.keys);
+    await this.loadStoredFlagsUnlocked();
+    if (this.encryptedFlagSet() !== journal.targetEncrypted) {
+      throw createSecureStoreError(
+        'The encryption setting has changed since credential cycling began.',
+        SECURE_STORE_TRANSITION_ERROR,
+      );
+    }
+
+    const storage = await AsyncStorage.multiGet(this.encryptedKeys());
     const updates = [];
 
     for (const [key, value] of storage) {
@@ -592,19 +624,12 @@ class SecureStore {
       updates.push([key, reencryptedValue]);
     }
 
-    const latestFlags = await this.loadStoredFlagsUnlocked();
-    const targetFlags = this.flagsWithEncryptionState(latestFlags, true);
-    updates.push([
-      SecureStore.SECURE_STORE_FLAG_KEY,
-      targetFlags.toString(),
-    ]);
     await this.writeAndVerifyUnlocked(updates);
 
     await saveNewPersistentCredential(
       Buffer.from(journal.newCredential, 'base64'),
     );
     this.credential = journal.newCredential;
-    this.flags = targetFlags;
     await AsyncStorage.removeItem(SECURE_STORE_TRANSITION_STORAGE_KEY);
   }
 
@@ -632,7 +657,7 @@ class SecureStore {
    * strict. Unreadable ciphertext is never removed or replaced here.
    */
   async validateEncryptedStorageUnlocked({allowPartialFailure = false} = {}) {
-    const storage = await AsyncStorage.multiGet(this.keys);
+    const storage = await AsyncStorage.multiGet(this.encryptedKeys());
     const failures = [];
 
     for (const [key, value] of storage) {
@@ -706,6 +731,11 @@ class SecureStore {
         return this.initializeUnlocked(null);
       }
 
+      // A disabled wallet can still own encrypted pending requests. Without
+      // the device-only credential (for example after a device restore) that
+      // ciphertext can never be read again. Generate a replacement credential
+      // as usual; initializeUnlocked() discards the unreadable pending blob so
+      // the unencrypted store stays usable. No other key is touched.
       try {
         persistentCredential = await generatePersistentCredential();
       } catch(e) {
@@ -789,8 +819,12 @@ class SecureStore {
         await this.migrateLegacyPlaintextJsonKey(
           NOTIFICATIONS_STORAGE_INTERNAL_KEY,
         );
+      } else {
+        await this.discardUnreadablePendingRequestsUnlocked();
+        await this.migrateLegacyPlaintextJsonKey(DEEPLINK_STORAGE_INTERNAL_KEY);
       }
     } else if (credential != null) {
+      await this.discardUnreadablePendingRequestsUnlocked();
       const journal = {
         version: SECURE_STORE_TRANSITION_VERSION,
         operation: TRANSITION_ENCRYPT,
@@ -802,6 +836,57 @@ class SecureStore {
       await this.recoverEncryptionStateTransitionUnlocked(journal);
       await this.validateEncryptedStorageUnlocked();
     }
+  }
+
+  /**
+   * Pending requests stay encrypted under the Keychain credential even while
+   * wallet-storage encryption is disabled. If that credential was lost or
+   * replaced (device restore), their ciphertext is permanently unreadable and
+   * would otherwise break every later read/write of the key and block
+   * re-enabling encryption. Pending requests are not recovery-critical, so on
+   * an UNENCRYPTED store with no transition in progress the unreadable blob
+   * is removed. This never runs for an encrypted store, where the same
+   * credential protects seeds and a mismatch must keep failing closed, and it
+   * never touches any other key.
+   */
+  async discardUnreadablePendingRequestsUnlocked() {
+    if (this.credential == null) return false;
+    if (!this.keys.includes(DEEPLINK_STORAGE_INTERNAL_KEY)) return false;
+
+    const [storedFlags, transitionJournal, pending] = await AsyncStorage.multiGet([
+      SecureStore.SECURE_STORE_FLAG_KEY,
+      SECURE_STORE_TRANSITION_STORAGE_KEY,
+      DEEPLINK_STORAGE_INTERNAL_KEY,
+    ]);
+    const storeIsEncrypted = !!new BigNumber(storedFlags[1] || 0)
+      .and(SecureStore.FLAG_STORE_IS_ENCRYPTED)
+      .toNumber();
+
+    if (storeIsEncrypted || transitionJournal[1] != null) return false;
+    if (pending[1] == null) return false;
+    if (this.tryDecryptWithCredential(pending[1], this.credential).decrypted) {
+      return false;
+    }
+
+    try {
+      // Legacy plaintext is migrated, not discarded.
+      this.validatePlaintextForKey(DEEPLINK_STORAGE_INTERNAL_KEY, pending[1]);
+      return false;
+    } catch (_) {}
+
+    await AsyncStorage.removeItem(DEEPLINK_STORAGE_INTERNAL_KEY);
+    if ((await AsyncStorage.getItem(DEEPLINK_STORAGE_INTERNAL_KEY)) != null) {
+      throw createSecureStoreError(
+        'Unreadable pending requests could not be removed.',
+        SECURE_STORE_TRANSITION_ERROR,
+      );
+    }
+
+    discardedPendingRequestsNotice = true;
+    console.warn(
+      'Pending requests could not be decrypted with the device credential and were removed.',
+    );
+    return true;
   }
 
   async initialize(credential) {
@@ -848,8 +933,12 @@ class SecureStore {
     } else return false
   }
 
+  encryptedKeys() {
+    return this.isEncrypted() ? this.keys : [DEEPLINK_STORAGE_INTERNAL_KEY];
+  }
+
   isEncryptedKey(key) {
-    return this.isEncrypted() && this.keys.includes(key)
+    return this.encryptedKeys().includes(key);
   }
 
   validateCredential() {
@@ -877,10 +966,8 @@ class SecureStore {
       // This is expected for the plaintext value written by older releases.
     }
 
-    let plaintextValue = storedValue;
-    let parsedValue;
     try {
-      parsedValue = JSON.parse(plaintextValue);
+      this.validatePlaintextForKey(key, storedValue);
     } catch (e) {
       // Unknown data may be ciphertext from an unavailable credential. Leave
       // it untouched so one feature-local failure cannot destroy recoverable
@@ -888,16 +975,8 @@ class SecureStore {
       return false;
     }
 
-    if (
-      parsedValue == null ||
-      typeof parsedValue !== 'object' ||
-      Array.isArray(parsedValue)
-    ) {
-      return false;
-    }
-
-    const encryptedValue = await this.encryptData(plaintextValue);
-    if (this.decryptData(encryptedValue) !== plaintextValue) {
+    const encryptedValue = await this.encryptData(storedValue);
+    if (this.decryptData(encryptedValue) !== storedValue) {
       throw new Error(`Unable to verify secure storage migration for ${key}`);
     }
 
@@ -929,7 +1008,12 @@ class SecureStore {
 
     const plaintextStorage = await AsyncStorage.multiGet(this.keys);
     for (const [key, value] of plaintextStorage) {
-      if (value != null) this.validatePlaintextForKey(key, value);
+      if (value == null) continue;
+
+      const plaintext = key === DEEPLINK_STORAGE_INTERNAL_KEY
+        ? this.tryDecryptWithCredential(value, this.credential).value ?? value
+        : value;
+      this.validatePlaintextForKey(key, plaintext);
     }
 
     const journal = {
@@ -980,17 +1064,13 @@ class SecureStore {
     const newCredential = await randomBytes(128);
     const newCredentialString = newCredential.toString('base64');
 
-    if (!this.encryptedFlagSet()) {
-      this.credential = await saveNewPersistentCredential(newCredential);
-      return this.credential;
-    }
-
+    const encrypted = this.encryptedFlagSet();
     await this.validateEncryptedStorageUnlocked();
     const journal = {
       version: SECURE_STORE_TRANSITION_VERSION,
       operation: TRANSITION_CYCLE_CREDENTIAL,
-      sourceEncrypted: true,
-      targetEncrypted: true,
+      sourceEncrypted: encrypted,
+      targetEncrypted: encrypted,
       oldCredential: this.credential,
       newCredential: newCredentialString,
       createdAt: Date.now(),

@@ -242,6 +242,8 @@ const AuthenticationRequestInfoContent = props => {
     signerSystemID,
     signerSystemName,
     signerIdentityID,
+    appOrDelegatorID,
+    appOrDelegatorFqn,
     provisioningDetailsBufferString,
     provisioningDetailIndex,
     cancel,
@@ -495,7 +497,7 @@ const AuthenticationRequestInfoContent = props => {
     return requiredSystemIds.every(systemId => resolvedSystemNames[systemId]);
   }, [requiredSystemIds, resolvedSystemNames]);
   const signerChainId = resolvedSystemNames[signerSystemID] || signerSystemName;
-  const canOpenSignerDetails = signerChainId && signerIdentityID;
+  const canOpenSignerDetails = Boolean(signerSystemID && signerIdentityID);
   const systemLabel = signerChainId || signerSystemID;
 
   const requiredIds = useMemo(() => {
@@ -836,12 +838,12 @@ const AuthenticationRequestInfoContent = props => {
       throw new Error('Signer identity is not available');
     }
 
-    return getVerusId(signerChainId, signerIdentityID);
-  }, [canOpenSignerDetails, signerChainId, signerIdentityID]);
+    return getVerusId(signerSystemID, signerIdentityID);
+  }, [canOpenSignerDetails, signerSystemID, signerIdentityID]);
   const loadSignerFriendlyNames = useCallback(
     async identityObj => {
       try {
-        const coinObj = CoinDirectory.getBasicCoinObj(signerChainId);
+        const coinObj = CoinDirectory.getBasicCoinObj(signerSystemID);
         if (!coinObj) throw new Error('Signer network is not available');
 
         return getFriendlyNameMap(coinObj.system_id, identityObj);
@@ -852,7 +854,7 @@ const AuthenticationRequestInfoContent = props => {
         };
       }
     },
-    [signerChainId],
+    [signerSystemID],
   );
 
   const getAllowList = () => {
@@ -2026,6 +2028,7 @@ const AuthenticationRequestInfoContent = props => {
         <RequestCard
           action="wants you to sign in"
           requester={{request, signerFqn, signerIdentityID, signerSystemID, signerSystemName: systemLabel, sigtime,
+            appOrDelegatorID, appOrDelegatorFqn,
             loadVerusId: loadSignerVerusId, loadFriendlyNames: loadSignerFriendlyNames}}
           sections={requestDetailsSections}
           showResponder={!shouldShowLinkAsPrimary}
@@ -2035,7 +2038,7 @@ const AuthenticationRequestInfoContent = props => {
             ? 'No linked VerusID can sign this request.'
             : `${deliveryInfo.type === GENERIC_REQUEST_DELIVERY_TYPES.NONE
               ? 'No response will be sent to the requester.'
-              : `The wallet sends your VerusID and a signature to ${getResponseHostLabel(deliveryInfo.destinationHost)}.`}${invoiceNotice ? ` ${invoiceNotice}` : ''}`}
+              : `The wallet sends your VerusID and a signature to ${getResponseHostLabel(deliveryInfo.destinationHost)}.`}${details.returnStorageIdentities() ? ` The app also gets the VerusIDs and networks of your shared storage${appOrDelegatorFqn ? ` for ${appOrDelegatorFqn}` : ''}.` : ''}${invoiceNotice ? ` ${invoiceNotice}` : ''}`}
         />
 
         {hasRequirements && (

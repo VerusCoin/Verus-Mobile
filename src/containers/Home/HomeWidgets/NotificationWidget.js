@@ -23,6 +23,8 @@ import {useOnboardingTheme} from '../../../theme/onboarding';
 import {fontStyle} from '../../../globals/fonts';
 import {BasicNotification, LoadingNotification, VerusIdProvisioningNotification} from '../../../utils/notification';
 import VerusIdReadyCard from './VerusIdReadyCard';
+import {authorizationNotifications} from '../../../utils/appAuthorization/notifications';
+import AppConnectNoticeCard from './AppConnectNoticeCard';
 import LinkVerusIdSheet from '../../Services/ServiceComponents/VerusIdService/LinkVerusIdSheet';
 import {createRegistrationContext} from '../../../utils/identityRegistration';
 import {updateRegistrationUiState} from '../../../actions/actions/services/dispatchers/verusid/registration';
@@ -60,6 +62,10 @@ const NotificationWidget = ({followsHomeNotice = false}) => {
   const activeAccount = useSelector(state => state.authentication.activeAccount);
   const accountHash = activeAccount?.accountHash ?? null;
   const jobs = useObjectSelector(state => state.channelStore_verusid.registrationJobs || {});
+  const authorizationJobs = useObjectSelector(state => state.channelStore_verusid.authorizationJobs || {});
+  // App authorization and registration share the durable Activity rows.
+  // Redesign 2026-12-09: Connect requests draw their own card form.
+  const authorizationNotices = authorizationNotifications(authorizationJobs, accountHash);
   const registrationNotices = registrationNotifications(jobs, accountHash);
   const [linkTarget, setLinkTarget] = useState(null);
   // The link sheet stays mounted until its close animation ends, also when its
@@ -107,11 +113,25 @@ const NotificationWidget = ({followsHomeNotice = false}) => {
   const updateReady = (jobId, patch) => updateRegistrationUiState(jobId, patch, createRegistrationContext()).catch(() => {
     // Keep the card recoverable when this optional presentation write fails.
   });
-  if (actionableNotifications.length === 0 && registrationNotices.length === 0 && !linkTarget && !linkSheetOpen) return null;
+  if (actionableNotifications.length === 0 && registrationNotices.length === 0 &&
+    authorizationNotices.length === 0 && !linkTarget && !linkSheetOpen) return null;
 
   return (
     <View style={[styles.container, followsHomeNotice && styles.followingContainer]}>
       <LinkVerusIdSheet target={linkTarget} onClose={() => setLinkTarget(null)} onClosed={() => setLinkSheetOpen(false)} />
+      {authorizationNotices.map((notice, index) => (
+        <AppConnectNoticeCard
+          key={notice.uid}
+          notice={notice}
+          job={authorizationJobs[notice.jobId]}
+          theme={theme}
+          styles={styles}
+          navigation={navigation}
+          dispatch={dispatch}
+          spaced={index < authorizationNotices.length - 1 ||
+            registrationNotices.length > 0 || actionableNotifications.length > 0}
+        />
+      ))}
       {registrationNotices.map((notice, index) => notice.ready ? <View key={notice.uid} style={styles.cardSpacing}>
         <VerusIdReadyCard active={isFocused} celebrate={!notice.celebrated} highlight={notice.identityName} remainder="is ready"
           label="Link VerusID" theme={theme} onAction={() => openLinkSheet({jobId: notice.jobId, name: notice.identityName})}
@@ -124,7 +144,7 @@ const NotificationWidget = ({followsHomeNotice = false}) => {
           {/* No flex here: these lines sit in a column, where flex 1 gave them zero height.
               The status is its own sentence, so it gets its own line under the name. */}
           <Text style={[theme.typography.bodySm, styles.title, styles.columnTitle, styles.highlight, {color: theme.colors.textPrimary}]}>
-            {notice.identityName}
+            {notice.identityName || notice.title[0]}
           </Text>
           <View style={{flexDirection: 'row', alignItems: 'center', gap: 4}}>
           {!!notice.tone && <CircleAlert size={14} color={theme.colors[`${notice.tone}Text`]} />}

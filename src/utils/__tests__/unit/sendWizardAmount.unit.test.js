@@ -401,6 +401,9 @@ describe('Send Amount step, estimate info only for a conversion (R4 B)', () => {
     const estimate = view.root.findByType('AmountEstimate');
     expect(estimate.props.estimatedOutput).not.toBeNull();
     expect(estimate.props.onOpenEstimateInfo).toBeUndefined();
+    // The funds arrive on Ethereum: the receive row shows the Ethereum badge,
+    // not the badge of the Verus-side coin.
+    expect(estimate.props.receiveBadge).toBe('ETH');
   });
 });
 

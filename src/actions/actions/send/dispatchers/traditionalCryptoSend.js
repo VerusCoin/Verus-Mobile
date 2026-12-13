@@ -38,6 +38,9 @@ export const traditionalCryptoSend = async (
     ? networks[toLowerCaseCLocale(coinObj.id)]
     : networks["default"];
 
+  // Low (0) trusts the server-reported inputs, Mid (1) checks every input
+  // against its hashed previous transaction, High (2) also checks a Merkle
+  // proof against a header from a second server.
   let verifyMerkle, verifyTxid;
 
   if (coinSettings[coinObj.id]) {
@@ -107,15 +110,15 @@ export const traditionalCryptoSend = async (
             {
               amount:
                 res.result.fee != null
-                  ? new TraditionalCryptoSendFee(res.result.fee).getParamValue
+                  ? res.result.fee
                   : tradSendFee != null
-                  ? tradSendFee.getParamValue
+                  ? tradSendFee.getParamValue()
                   : coinObj.fee,
-              isPerByte: tradSendFee != null && tradSendFee.isPerByte,
+              isPerByte: res.result.fee == null && tradSendFee?.isPerByte === true,
               currency: res.result.feeCurr == null ? coinObj.id : res.result.feeCurr,
             },
           ],
-          utxoCrossChecked: true,
+          utxoCrossChecked: res.result.utxoCrossChecked ?? true,
           coinObj,
           channel,
           memo: resultHasMemo ? res.result.memo : memo,
@@ -198,7 +201,7 @@ export const traditionalCryptoSend = async (
           fees: [
             {
               amount: res.result.fee,
-              isPerByte: tradSendFee != null && tradSendFee.isPerByte,
+              isPerByte: false,
               currency: res.result.feeCurr == null ? coinObj.id : res.result.feeCurr,
             },
           ],

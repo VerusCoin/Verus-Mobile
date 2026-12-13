@@ -5,7 +5,9 @@ jest.mock('../../identityUpdate/verifiedSubmission', () => ({
   assertIdentityUpdateContext: jest.fn(),
   getIdentityUpdateLockContext: jest.fn(async context => ({chainId: context.systemId, nextBlockHeight: 101})),
   validateIdentityUpdateContext: jest.fn(async () => 100),
-  assertIdentityUpdateSigningAuthority: jest.fn(async () => []),
+  inspectIdentityUpdateContext: jest.fn(async context => ({
+    identitySnapshots: [], lockContext: {chainId: context.systemId, nextBlockHeight: 101},
+  })),
 }));
 const mockRootCoin = {
   id: 'VRSC',
@@ -157,6 +159,8 @@ const mockFindCoinObj = jest.fn((key, _userName, useSystemId) => {
 });
 const mockDeriveKeyPair = jest.fn();
 const mockGetAddressUtxos = jest.fn();
+const mockGetSignedFundingUtxos = jest.fn((_systemId, inputs) => inputs);
+const mockIsSupportedFundingUtxo = jest.fn(() => true);
 const mockGetInfo = jest.fn();
 const mockGetTransaction = jest.fn();
 const mockSendRawTransaction = jest.fn();
@@ -240,13 +244,25 @@ jest.mock('../../api/channels/vrpc/callCreators', () => ({
   sendRawTransaction: mockSendRawTransaction,
 }));
 
+jest.mock('../../api/channels/vrpc/requests/getAddressUtxos', () => ({
+  ...jest.requireActual('../../api/channels/vrpc/requests/getAddressUtxos'),
+  getFundingPrevouts: jest.fn(async (_systemId, inputs) => inputs),
+  getSignedFundingUtxos: (...args) => mockGetSignedFundingUtxos(...args),
+  isSupportedFundingUtxo: (...args) => mockIsSupportedFundingUtxo(...args),
+}));
+
 jest.mock('../../api/channels/verusid/callCreators', () => ({
   getCurrency: mockGetCurrency,
   getFriendlyNameMap: mockGetFriendlyNameMap,
   getIdentity: mockGetIdentity,
 }));
 
+jest.mock('../../api/channels/verusid/requests/getIdentity', () => ({
+  getIdentity: (...args) => mockGetIdentity(...args),
+}));
+
 jest.mock('../../api/channels/verusid/requests/updateIdentity', () => ({
+  extractIdOutputFromTx: jest.requireActual('../../api/channels/verusid/requests/updateIdentity').extractIdOutputFromTx,
   createUpdateIdentityWithCurrencyTransferTx: mockCreateUpdateIdentityWithCurrencyTransferTx,
   createUpdateIdentityTxWithUtxos: mockCreateUpdateIdentityTxWithUtxos,
   getUpdatableIdentity: mockGetUpdatableIdentity,
@@ -399,6 +415,27 @@ const pbaasUtxo = makeUtxo({
   satoshis: 30000,
 });
 
+// Use a real identity definition so replay checks inspect the signed output.
+const claimIdentityOutput = (flags = 0, externalRecovery = false) => {
+  const {Identity, IdentityScript, nameAndParentAddrToIAddr} = require('verus-typescript-primitives');
+  const system = nameAndParentAddrToIAddr('VRSCTEST');
+  const subject = nameAndParentAddrToIAddr('gift', system);
+  const identity = Identity.fromJson({
+    version: 3,
+    flags,
+    name: 'gift',
+    parent: system,
+    systemid: system,
+    primaryaddresses: [mockDestinationAddress],
+    minimumsignatures: 1,
+    recoveryauthority: externalRecovery ? system : subject,
+    revocationauthority: subject,
+    timelock: 0,
+  });
+
+  return {value: 0, script: IdentityScript.fromIdentity(identity).toBuffer()};
+};
+
 describe('spendable key claim utilities', () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -461,6 +498,9 @@ describe('spendable key claim utilities', () => {
     mockGetUpdatableIdentity.mockResolvedValue({
       tx: 'raw-id-tx',
       identity: {
+        recoveryAuthority: {toAddress: () => mockClaimedIdentityAddress},
+        revocationAuthority: {toAddress: () => mockClaimedIdentityAddress},
+        hasTokenizedIdControl: () => false,
         setPrimaryAddresses: jest.fn(),
         setPrivateAddress: jest.fn(),
         toBuffer: jest.fn(() => Buffer.from('dd', 'hex')),
@@ -493,7 +533,9 @@ describe('spendable key claim utilities', () => {
       result: rawTx === 'signed-identity' ? 'identity-txid' : 'sweep-txid',
     }));
     mockTxInputsByHex['funded-sweep'] = [inputForUtxo(rootSweepUtxo)];
+    mockTxInputsByHex['signed-sweep'] = [inputForUtxo(rootSweepUtxo)];
     mockTxInputsByHex['funded-pbaas-sweep'] = [inputForUtxo(pbaasUtxo)];
+    mockTxOutputsByHex['signed-identity'] = [claimIdentityOutput()];
     mockTxOutputsByHex['raw-id-tx'] = [
       {script: Buffer.from('aa', 'hex'), value: 0},
     ];
@@ -504,6 +546,84 @@ describe('spendable key claim utilities', () => {
       {script: Buffer.from('cc', 'hex'), value: 0},
     ];
   });
+
+  it.each([true, false])(
+    'bounds RPC discovery for duplicate user/storage records (full names: %s)',
+    async hasFullNames => {
+      const userID = 'user-identity';
+      const storageID = 'storage-identity';
+      const records = [userID, storageID].map((identityID, index) => ({
+        status: 'active',
+        txid: String(index + 1).repeat(64),
+        vout: 0,
+        blockheight: 100,
+        fullyqualifiedname: hasFullNames ? `${identityID}@` : undefined,
+        identity: {
+          identityaddress: identityID,
+          minimumsignatures: 1,
+          primaryaddresses: [mockRootClaimAddress],
+          recoveryauthority: userID,
+          revocationauthority: userID,
+          systemid: 'iJhCezBExJHvtyH3fGhNnt2NhU4Ztkf2yq',
+        },
+      }));
+      const outputs = records.map((record, index) => ({
+        txid: record.txid,
+        outputIndex: record.vout,
+        height: record.blockheight,
+        script: index === 0 ? 'f1' : 'f2',
+        satoshis: 0,
+        fullyqualifiedname: record.fullyqualifiedname,
+      }));
+      mockUnpackOutput.mockImplementation(
+        (output, _system, _input, allowIdentity) => {
+          if (!allowIdentity) throw new Error('identity output');
+          const index = output.script.toString('hex') === 'f1' ? 0 : 1;
+          return {
+            master: {eval: 14, data: {toJson: () => records[index].identity}},
+          };
+        },
+      );
+      mockGetAddressUtxos.mockImplementation(async (_system, addresses) => ({
+        result: addresses[0] === mockRootClaimAddress ? outputs : [],
+      }));
+      mockEndpoints[
+        mockRootCoin.system_id
+      ].getIdentitiesWithAddress.mockResolvedValue({result: records});
+      mockGetIdentity.mockImplementation(async (_system, identityID) => ({
+        result: {
+          ...records.find(
+            record => record.identity.identityaddress === identityID,
+          ),
+          fullyqualifiedname: `${identityID}@`,
+        },
+      }));
+      mockGetFriendlyNameMap.mockImplementation(
+        jest.requireActual(
+          '../../api/channels/verusid/requests/getFriendlyNameMap',
+        ).getFriendlyNameMap,
+      );
+
+      const plan = await discoverSpendableKeyClaims({
+        mnemonic: 'synthetic seed',
+        requestIsTestnet: false,
+        activeCoinsForUser: [],
+      });
+      expect(plan.systems[0].identities).toHaveLength(2);
+      expect(
+        plan.systems[0].identities.find(
+          identity => identity.identityAddress === storageID,
+        ).authorityNames,
+      ).toEqual({[userID]: `${userID}@`});
+      // Before deduplication this fixture made 14 getidentity reads (18 RPC
+      // calls total). Complete records now need none; missing names need two.
+      expect(mockGetIdentity).toHaveBeenCalledTimes(hasFullNames ? 0 : 2);
+      expect(mockGetAddressUtxos).toHaveBeenCalledTimes(3);
+      expect(
+        mockEndpoints[mockRootCoin.system_id].getIdentitiesWithAddress,
+      ).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('keeps top-level identity overrides separate from RPC metadata during discovery', async () => {
     const identity = {
@@ -539,6 +659,35 @@ describe('spendable key claim utilities', () => {
       flags: 0,
       contentmap: null,
     });
+  });
+
+  it('enriches partial address-index identities before checking gift ownership', async () => {
+    const partial = {identityaddress: mockClaimedIdentityAddress};
+    const identity = {
+      ...partial,
+      minimumsignatures: 1,
+      primaryaddresses: [mockRootClaimAddress],
+    };
+    mockEndpoints[
+      mockRootCoin.system_id
+    ].getIdentitiesWithAddress.mockResolvedValue({
+      result: [{identity: partial}],
+    });
+    mockGetIdentity.mockResolvedValue({
+      result: {identity, fullyqualifiedname: 'gift.parent@'},
+    });
+
+    const plan = await discoverSpendableKeyClaims({
+      mnemonic: 'seed words',
+      requestIsTestnet: false,
+      activeCoinsForUser: [],
+    });
+    expect(plan.systems[0].identities).toHaveLength(1);
+    expect(plan.systems[0].identities[0]).toMatchObject({
+      identityAddress: mockClaimedIdentityAddress,
+      fullyQualifiedName: 'gift.parent@',
+    });
+    expect(mockGetIdentity).toHaveBeenCalledTimes(1);
   });
 
   it.each(['gift.dudecoin.VRSCTEST@', undefined])(
@@ -763,6 +912,40 @@ describe('spendable key claim utilities', () => {
     ).toEqual([pbaasUtxo]);
   });
 
+  it('starts both asset indexes together and marks a failed identity scan incomplete', async () => {
+    let resolveUtxos;
+    mockGetAddressUtxos.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          resolveUtxos = resolve;
+        }),
+    );
+    const identityLookup =
+      mockEndpoints[mockRootCoin.system_id].getIdentitiesWithAddress;
+    identityLookup.mockRejectedValueOnce(
+      new Error('Identity index unavailable'),
+    );
+    const discovery = discoverSpendableKeyClaims({
+      mnemonic: 'seed words',
+      requestIsTestnet: false,
+      activeCoinsForUser: [],
+      includeKnownSystems: true,
+    });
+
+    // Key derivation resolves first; neither network index waits for the other.
+    await Promise.resolve();
+    expect(mockGetAddressUtxos).toHaveBeenCalledTimes(1);
+    expect(identityLookup).toHaveBeenCalledTimes(1);
+    resolveUtxos({result: []});
+
+    const plan = await discovery;
+    expect(plan.scanUniverseComplete).toBe(false);
+    expect(plan.systems[0]).toMatchObject({
+      identityLookupSucceeded: false,
+      identityLookupError: 'Identity index unavailable',
+    });
+  });
+
   it('marks an empty complete locally supported PBaaS scan as exhaustive', async () => {
     const claimPlan = await discoverSpendableKeyClaims({
       mnemonic: 'seed words',
@@ -913,6 +1096,25 @@ describe('spendable key claim utilities', () => {
     );
   });
 
+  it('marks a token-controlled gift identity as unsupported during discovery', async () => {
+    const identity = {
+      identityaddress: mockClaimedIdentityAddress,
+      minimumsignatures: 1,
+      primaryaddresses: [mockRootClaimAddress],
+      flags: 4,
+    };
+    mockEndpoints[mockRootCoin.system_id].getIdentitiesWithAddress.mockResolvedValue({
+      result: [{identity}],
+    });
+    mockGetIdentity.mockResolvedValue({result: {identity}});
+
+    const plan = await discoverSpendableKeyClaims({
+      mnemonic: 'seed words', requestIsTestnet: false, activeCoinsForUser: [],
+    });
+
+    expect(plan.systems[0].identities[0].unsupportedReason).toMatch(/control token/);
+  });
+
   it('rejects unsupported multisig identities during preflight', async () => {
     await expect(
       preflightSpendableKeyClaim({
@@ -959,7 +1161,11 @@ describe('spendable key claim utilities', () => {
     ).rejects.toThrow('no native funds');
   });
 
-  it('uses the higher sweep fee when claiming non-native assets', async () => {
+  it('pays every verified reserve balance even when the index omits a currency', async () => {
+    mockGetSignedFundingUtxos.mockReturnValueOnce([
+      rootFeeUtxo, rootTokenUtxo, rootSecondTokenUtxo,
+    ]);
+
     mockTxInputsByHex['funded-sweep'] = [
       inputForUtxo(rootFeeUtxo),
       inputForUtxo(rootTokenUtxo),
@@ -974,7 +1180,8 @@ describe('spendable key claim utilities', () => {
             systemId: mockRootCoin.system_id,
             coinObj: mockRootCoin,
             claimWif: 'claim-wif',
-            utxos: [rootFeeUtxo, rootTokenUtxo, rootSecondTokenUtxo],
+            claimAddress: mockRootClaimAddress,
+            utxos: [rootFeeUtxo, rootTokenUtxo, {...rootSecondTokenUtxo, currencyvalues: {}}],
             identities: [],
           },
         ],
@@ -984,6 +1191,11 @@ describe('spendable key claim utilities', () => {
       },
     });
 
+    expect(mockGetSignedFundingUtxos).toHaveBeenCalledWith(
+      mockRootCoin.system_id,
+      expect.any(Array),
+      mockRootClaimAddress,
+    );
     expect(mockEndpoints[mockRootCoin.system_id].fundRawTransaction).toHaveBeenCalledWith(
       'unfunded-sweep',
       expect.arrayContaining([
@@ -1008,12 +1220,125 @@ describe('spendable key claim utilities', () => {
     );
   });
 
-  it('rejects standalone sweeps that exceed the planned native fee', async () => {
+  describe('outputs the claim key cannot spend by itself', () => {
+    // The address index lists it under the claim address, but its script also
+    // names another controller.
+    const sharedUtxo = makeUtxo({
+      txid: '5a'.repeat(32),
+      outputIndex: 3,
+      satoshis: 5000,
+      currencyvalues: {[mockRootCoin.system_id]: '0.00005'},
+    });
+    const claim = utxos => preflightSpendableKeyClaim({
+      claimPlan: {
+        requestIsTestnet: false,
+        systems: [
+          {
+            systemId: mockRootCoin.system_id,
+            coinObj: mockRootCoin,
+            claimWif: 'claim-wif',
+            claimAddress: mockRootClaimAddress,
+            utxos,
+            identities: [],
+          },
+        ],
+      },
+      destinationBySystem: {
+        [mockRootCoin.system_id]: mockDestinationAddress,
+      },
+    });
+
+    beforeEach(() => {
+      mockIsSupportedFundingUtxo.mockImplementation(
+        (_systemId, utxo) => utxo !== sharedUtxo,
+      );
+    });
+
+    afterEach(() => {
+      mockIsSupportedFundingUtxo.mockImplementation(() => true);
+    });
+
+    it('stay on the key while everything else is claimed', async () => {
+      mockTxInputsByHex['funded-sweep'] = [
+        inputForUtxo(rootFeeUtxo),
+        inputForUtxo(rootTokenUtxo),
+      ];
+
+      const plan = await claim([sharedUtxo, rootFeeUtxo, rootTokenUtxo]);
+
+      expect(mockIsSupportedFundingUtxo).toHaveBeenCalledWith(
+        mockRootCoin.system_id,
+        sharedUtxo,
+        mockRootClaimAddress,
+      );
+      // It is neither bound for signing nor offered to the node as an input.
+      expect(mockGetSignedFundingUtxos).toHaveBeenCalledWith(
+        mockRootCoin.system_id,
+        [rootFeeUtxo, rootTokenUtxo],
+        mockRootClaimAddress,
+      );
+      expect(mockEndpoints[mockRootCoin.system_id].fundRawTransaction).toHaveBeenCalledWith(
+        'unfunded-sweep',
+        [
+          {txid: rootFeeUtxo.txid, voutnum: rootFeeUtxo.outputIndex},
+          {txid: rootTokenUtxo.txid, voutnum: rootTokenUtxo.outputIndex},
+        ],
+        mockDestinationAddress,
+        0.0002,
+      );
+      expect(plan.transactions).toHaveLength(1);
+      expect(plan.transactions[0].inputs).toEqual([rootFeeUtxo, rootTokenUtxo]);
+      // The review is told what the claim leaves behind.
+      expect(plan.unclaimable).toEqual([
+        {
+          systemId: mockRootCoin.system_id,
+          currencyId: mockRootCoin.system_id,
+          satoshis: '5000',
+          amount: '0.00005',
+        },
+      ]);
+    });
+
+    it('are named as the reason when nothing else is on the key', async () => {
+      await expect(claim([sharedUtxo])).rejects.toThrow(
+        'cannot claim with the key alone',
+      );
+      expect(mockEndpoints[mockRootCoin.system_id].fundRawTransaction).not.toHaveBeenCalled();
+    });
+  });
+
+  it('reports nothing left behind when the claim key controls every output', async () => {
+    mockTxInputsByHex['funded-sweep'] = [inputForUtxo(rootFeeUtxo)];
+
+    const plan = await preflightSpendableKeyClaim({
+      claimPlan: {
+        requestIsTestnet: false,
+        systems: [
+          {
+            systemId: mockRootCoin.system_id,
+            coinObj: mockRootCoin,
+            claimWif: 'claim-wif',
+            claimAddress: mockRootClaimAddress,
+            utxos: [rootFeeUtxo],
+            identities: [],
+          },
+        ],
+      },
+      destinationBySystem: {
+        [mockRootCoin.system_id]: mockDestinationAddress,
+      },
+    });
+
+    expect(plan.unclaimable).toEqual([]);
+  });
+
+  it.each([
+    [{[mockRootCoin.system_id]: '10001'}, 'Fee exceeds maximum spendable key claim fee.'],
+    [{[mockRootCoin.system_id]: '10000', [rootTokenCurrencyId]: '1'}, 'Unexpected non-native funding fee'],
+  ])('rejects an excessive native fee or any reserve fee in a standalone sweep', async (fees, message) => {
     mockValidateFundedCurrencyTransfer.mockReturnValueOnce({
       valid: true,
-      fees: {
-        [mockRootCoin.system_id]: '10001',
-      },
+      fees,
     });
 
     await expect(
@@ -1034,7 +1359,7 @@ describe('spendable key claim utilities', () => {
           [mockRootCoin.system_id]: mockDestinationAddress,
         },
       }),
-    ).rejects.toThrow('Fee exceeds maximum spendable key claim fee.');
+    ).rejects.toThrow(message);
   });
 
   it('requires the higher native fee for non-native asset sweeps', async () => {
@@ -1087,6 +1412,39 @@ describe('spendable key claim utilities', () => {
         },
       }),
     ).rejects.toThrow('No claimable transparent funds or VerusIDs');
+  });
+
+  it('keeps independent fee inputs and the final asset sweep usable regardless of RPC order', async () => {
+    const {nameAndParentAddrToIAddr} = require('verus-typescript-primitives');
+    const secondIdentityAddress = nameAndParentAddrToIAddr('second-claim', mockClaimedIdentityAddress);
+    const originalInputs = [rootSweepUtxo, rootTokenUtxo, rootExactFeeUtxo];
+    const plan = await preflightSpendableKeyClaim({
+      claimPlan: {
+        requestIsTestnet: false,
+        systems: [{
+          systemId: mockRootCoin.system_id,
+          coinObj: mockRootCoin,
+          claimWif: 'claim-wif',
+          utxos: originalInputs,
+          identities: [
+            {identityAddress: mockClaimedIdentityAddress, result: {blockheight: 20}},
+            {identityAddress: secondIdentityAddress, result: {blockheight: 21}},
+          ],
+        }],
+      },
+      destinationBySystem: {[mockRootCoin.system_id]: mockDestinationAddress},
+    });
+
+    expect(plan.transactions).toHaveLength(2);
+    expect(mockCreateUpdateIdentityTxWithUtxos).toHaveBeenCalledWith(
+      expect.objectContaining({utxos: [rootExactFeeUtxo]}),
+    );
+    expect(mockCreateUpdateIdentityWithCurrencyTransferTx).toHaveBeenCalledWith(
+      expect.objectContaining({utxos: [rootSweepUtxo, rootTokenUtxo]}),
+    );
+    expect(originalInputs).toEqual([rootSweepUtxo, rootTokenUtxo, rootExactFeeUtxo]);
+    expect(mockEndpoints[mockRootCoin.system_id].fundRawTransaction).not.toHaveBeenCalled();
+    expect(mockSendRawTransaction).not.toHaveBeenCalled();
   });
 
   it('sets the wallet private address on every claimed identity when requested', async () => {
@@ -1394,6 +1752,54 @@ describe('spendable key claim utilities', () => {
     );
     expect(combinedOutput.address.isIAddr()).toBe(true);
   });
+
+  it.each(['recovery', 'revocation', 'control token'])(
+    'checks %s control before funding the claimed identity',
+    async authority => {
+      const self = mockClaimedIdentityAddress;
+      mockGetUpdatableIdentity.mockResolvedValueOnce({
+        tx: 'raw-id-tx',
+        identity: {
+          setPrimaryAddresses: jest.fn(),
+          recoveryAuthority: {toAddress: () => authority === 'recovery' ? 'external' : self},
+          revocationAuthority: {toAddress: () => authority === 'revocation' ? 'external' : self},
+          flags: authority === 'control token' ? 4 : 0,
+        },
+      });
+
+      // The token is on the bearer key. The gifted ID has the only native
+      // input available to pay the fee, so also check the change destination.
+      const preflight = preflightSpendableKeyClaim({
+        claimPlan: {
+          requestIsTestnet: false,
+          systems: [{
+            systemId: mockRootCoin.system_id,
+            coinObj: mockRootCoin,
+            claimWif: 'claim-wif',
+            utxos: [rootTokenUtxo],
+            identities: [{
+              identityAddress: self,
+              result: {blockheight: 20},
+              utxos: [rootIdentityNonNativeFeeUtxo],
+            }],
+          }],
+        },
+        destinationBySystem: {[mockRootCoin.system_id]: mockDestinationAddress},
+      });
+
+      if (authority === 'control token') {
+        await expect(preflight).rejects.toThrow('control token');
+        expect(mockCreateUpdateIdentityWithCurrencyTransferTx).not.toHaveBeenCalled();
+        return;
+      }
+
+      await preflight;
+      const build = mockCreateUpdateIdentityWithCurrencyTransferTx.mock.calls[0][0];
+      expect(build.changeAaddr).toBe(mockDestinationAddress);
+      expect(build.currencyTransferOutputs).toHaveLength(1);
+      expect(build.currencyTransferOutputs[0].address.getAddressString()).toBe(mockDestinationAddress);
+    },
+  );
 
   it('sets the wallet private address on combined identity and sweep claims', async () => {
     const plan = await preflightSpendableKeyClaim({
@@ -1871,8 +2277,10 @@ describe('spendable key claim utilities', () => {
   });
 
   it('broadcasts identity updates and locally signed sweeps', async () => {
-    const {validateIdentityUpdateContext} = require('../../identityUpdate/verifiedSubmission');
-    validateIdentityUpdateContext.mockResolvedValueOnce(100).mockResolvedValueOnce(105);
+    const {inspectIdentityUpdateContext} = require('../../identityUpdate/verifiedSubmission');
+    inspectIdentityUpdateContext.mockResolvedValueOnce({
+      identitySnapshots: [], lockContext: {chainId: mockRootCoin.system_id, nextBlockHeight: 106},
+    });
     const persistPendingBroadcast = jest.fn().mockResolvedValue();
     const result = await broadcastSpendableKeyClaim({
       ownerAccountHash: mockOwnerAccountHash,
@@ -1982,6 +2390,20 @@ describe('spendable key claim utilities', () => {
       }),
     );
 
+    // A previous release could have signed a sweep with a reserve fee.
+    // Its stored bytes must pass the new checks before a second handoff.
+    mockValidateFundedCurrencyTransfer.mockReturnValueOnce({
+      valid: true,
+      fees: {[rootTokenCurrencyId]: '1'},
+    });
+    await expect(broadcastSpendableKeyClaim({
+      ownerAccountHash: mockOwnerAccountHash,
+      pendingBroadcast: error.pendingBroadcast,
+      currentOwnerWalletBinding: mockOwnerWalletBinding,
+      persistPendingBroadcast: jest.fn().mockResolvedValue(),
+    })).rejects.toThrow('Unexpected non-native funding fee');
+    expect(mockSendRawTransaction).toHaveBeenCalledTimes(2);
+
     mockSendRawTransaction.mockResolvedValueOnce({result: 'sweep-txid'});
     const retryResult = await broadcastSpendableKeyClaim({
       ownerAccountHash: mockOwnerAccountHash,
@@ -1995,7 +2417,7 @@ describe('spendable key claim utilities', () => {
       [mockRootCoin.system_id, 'signed-sweep'],
       [mockRootCoin.system_id, 'signed-sweep'],
     ]);
-    expect(require('../../identityUpdate/verifiedSubmission').captureIdentityUpdateContext).toHaveBeenCalledTimes(1);
+    expect(require('../../identityUpdate/verifiedSubmission').captureIdentityUpdateContext).toHaveBeenCalledTimes(2);
     expect(mockSignUpdateIdentityTx).toHaveBeenCalledTimes(1);
     expect(retryResult.results.map(tx => tx.txid)).toEqual([
       'identity-txid',
@@ -2352,6 +2774,48 @@ describe('spendable key claim utilities', () => {
       mockTxInputsByHex['signed-identity'] = [{script: Buffer.from('01', 'hex')}];
       mockGetTransaction.mockResolvedValue({error: {code: -5, message: 'Not found'}});
       mockSendRawTransaction.mockResolvedValue({result: 'identity-txid'});
+    });
+
+    it.each([false, true])('rejects a saved token-controlled identity before relay (sweep: %s)', async includesSweep => {
+      const saved = releasedClaim();
+      saved.transactions[0].includesSweep = includesSweep;
+      mockTxOutputsByHex['signed-identity'] = [claimIdentityOutput(4)];
+
+      await expect(resume(saved)).rejects.toThrow('control token');
+      expect(mockSendRawTransaction).not.toHaveBeenCalled();
+    });
+
+    it.each(['wallet', 'identity'])('rechecks a saved combined sweep paying the %s', async target => {
+      const {nameAndParentAddrToIAddr} = require('verus-typescript-primitives');
+      const {Transaction, networks} = jest.requireActual('@bitgo/utxo-lib');
+      const {createUnfundedCurrencyTransfer} = jest.requireActual(
+        '@bitgo/utxo-lib/dist/src/smart_transactions',
+      );
+      const {toTransferDestination} = require('../../spendableKey/claimHelpers');
+      const system = nameAndParentAddrToIAddr('VRSCTEST');
+      const subject = nameAndParentAddrToIAddr('gift', system);
+
+      const address = target === 'identity' ? subject : mockDestinationAddress;
+      const payment = createUnfundedCurrencyTransfer(system, [{
+        currency: system,
+        satoshis: '10000',
+        address: toTransferDestination(address),
+      }], networks.verus);
+      mockTxOutputsByHex['signed-identity'] = [
+        claimIdentityOutput(0, true),
+        ...Transaction.fromHex(payment, networks.verus).outs,
+      ];
+
+      const saved = releasedClaim();
+      saved.transactions[0].includesSweep = true;
+
+      if (target === 'identity') {
+        await expect(resume(saved)).rejects.toThrow(/destination|signing conditions/i);
+        expect(mockSendRawTransaction).not.toHaveBeenCalled();
+      } else {
+        await resume(saved);
+        expect(mockSendRawTransaction).toHaveBeenCalledTimes(1);
+      }
     });
 
     it('sends the released stored bytes after proving they are absent, without signing again', async () => {

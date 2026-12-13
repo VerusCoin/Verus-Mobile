@@ -1,5 +1,7 @@
 import {
+  AppAuthorizationResponseOrdinalVDXFObject,
   AppEncryptionResponseOrdinalVDXFObject,
+  AuthenticationResponseOrdinalVDXFObject,
 } from 'verus-typescript-primitives';
 import {URL} from 'react-native-url-polyfill';
 import {ALLOW_HTTP_GENERIC_RESPONSE_POSTS} from '../../../../env/index';
@@ -17,6 +19,15 @@ export const responseContainsPlaintextAppEncryptionResponse = response => {
 };
 
 export const assertNoPlaintextAppEncryptionResponse = response => {
+  if (response?.details?.some(detail =>
+    detail instanceof AuthenticationResponseOrdinalVDXFObject && detail.data.hasStorageIdentities()
+  )) {
+    throw new Error('Storage identity replies must be encrypted.');
+  }
+
+  if (response?.details?.some(detail => detail instanceof AppAuthorizationResponseOrdinalVDXFObject)) {
+    throw new Error('App authorization replies must be encrypted.');
+  }
   // Viewing keys also grant channel access and must never be delivered in plaintext.
   if (responseContainsPlaintextAppEncryptionResponse(response)) {
     throw new Error(

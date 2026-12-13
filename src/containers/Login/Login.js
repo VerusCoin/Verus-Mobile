@@ -42,6 +42,8 @@ import {
 } from '../../utils/account/accountNetwork';
 import UnlockWalletSheet from './components/UnlockWalletSheet';
 import {normalizeWalletAvatar} from '../../utils/walletAvatar';
+import {consumeDiscardedPendingRequestsNotice} from '../../utils/keychain/secureStore';
+import {createAlert} from '../../actions/actions/alert/dispatchers/alert';
 import OnboardingStartSheet from '../Onboard/Welcome/OnboardingStartSheet';
 import {
   IMPORT_METHODS,
@@ -166,6 +168,21 @@ const Login = props => {
     props.setTestProfile,
     selectedNetworkKey,
   ]);
+
+  // Startup removes saved requests it cannot decrypt on this device.
+  useEffect(() => {
+    const showDiscardedRequestsNotice = () => {
+      if (consumeDiscardedPendingRequestsNotice()) {
+        createAlert(
+          'Saved requests removed',
+          'Saved requests could not be restored on this device and were removed. If one contained a gift, open its original link again.',
+        );
+      }
+    };
+
+    showDiscardedRequestsNotice();
+    return props.navigation.addListener('focus', showDiscardedRequestsNotice);
+  }, [props.navigation]);
 
   useEffect(() => {
     let active = true;

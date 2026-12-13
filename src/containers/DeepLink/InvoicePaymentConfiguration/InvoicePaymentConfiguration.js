@@ -7,6 +7,7 @@ import BigNumber from 'bignumber.js';
 import {
   SEND_MODAL_ADVANCED_FORM,
   SEND_MODAL_INVOICE_CONTEXT,
+  SEND_MODAL_BEFORE_SEND,
   SEND_MODAL_AMOUNT_FIELD,
   SEND_MODAL_CONTINUE_IMMEDIATELY,
   SEND_MODAL_CONVERTTO_FIELD,
@@ -38,6 +39,8 @@ import store from '../../../store';
 import {useObjectSelector} from '../../../hooks/useObjectSelector';
 import InvoicePaymentOptions from './InvoicePaymentOptions';
 import {getVerusPayInvoicePaymentDestination} from '../../../utils/deeplink/verusPayBurnChangePrice';
+import {getGenericResponseSigner} from '../../../utils/deeplink/genericResponse/ensureGenericResponseSigner';
+import {assertSignedRequestAuthorization, scopedRequestContext} from '../../../utils/deeplink/validator/appEncryptionAuthorization';
 
 const InvoicePaymentConfiguration = props => {
   const {
@@ -48,6 +51,7 @@ const InvoicePaymentConfiguration = props => {
     acceptedSystemsDefinitions,
     next,
     response,
+    request,
     detailIndex,
     renderInvoice,
     // The new invoice flow (InvoicePayFlow) renders the payment options itself.
@@ -174,6 +178,18 @@ const InvoicePaymentConfiguration = props => {
         wallet,
       );
 
+      let beforeSend;
+      if (request?.hasAppOrDelegatorID()) {
+        const user = getGenericResponseSigner(response);
+        const context = scopedRequestContext(request, user);
+        beforeSend = ({step = 'transfer', receipt} = {}) =>
+          assertSignedRequestAuthorization(request, {
+            ...context,
+            executionStep: `payment:${detailIndex}:${step}`,
+            executionReceipt: receipt,
+          }, user);
+      }
+
       openConvertOrCrossChainSendModal(coinObj, wallet, {
         [SEND_MODAL_INVOICE_CONTEXT]: {
           requester: signerFqn,
@@ -182,6 +198,7 @@ const InvoicePaymentConfiguration = props => {
           destinationDisplay,
           sourceLabel: wallet.name,
         },
+        [SEND_MODAL_BEFORE_SEND]: beforeSend,
         [SEND_MODAL_TO_ADDRESS_FIELD]: destination,
         [SEND_MODAL_AMOUNT_FIELD]: details.acceptsAnyAmount()
           ? ''

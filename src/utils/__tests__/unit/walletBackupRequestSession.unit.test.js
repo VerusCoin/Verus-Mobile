@@ -22,6 +22,7 @@ jest.mock('react-native', () => require('../../../tests/helpers/mockReactNative'
   TouchableOpacity: 'TouchableOpacity',
   TouchableWithoutFeedback: 'TouchableWithoutFeedback',
   View: 'View',
+  StyleSheet: {create: styles => styles},
 }));
 jest.mock('react-native-paper', () => ({
   ...jest.requireActual('react-native-paper'),

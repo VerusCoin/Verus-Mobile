@@ -15,7 +15,12 @@ jest.mock('react-redux', () => {
 });
 jest.mock('../../../store', () => ({getState: () => mockState}));
 jest.mock('react-native-safe-area-context', () => ({SafeAreaProvider: 'SafeAreaProvider', useSafeAreaInsets: () => ({top: 0})}));
-jest.mock('verusid-ts-client', () => ({primitives: require('verus-typescript-primitives')}));
+jest.mock('verusid-ts-client', () => ({
+  primitives: require('verus-typescript-primitives'),
+  // GenericRequestHome routes storage-ID sign-ins to the delegated completion screen.
+  requestsStorageIdentities: (...args) =>
+    jest.requireActual('verusid-ts-client/lib/requests/validation').requestsStorageIdentities(...args),
+}));
 jest.mock('../../../styles', () => ({}));
 jest.mock('../../../globals/colors', () => ({}));
 jest.mock('../../../components/AnimatedActivityIndicatorBox', () => 'ActivityIndicator');

@@ -59,6 +59,10 @@ import {
   GENERIC_REQUEST_REJECTION_CODES,
   getGenericRequestRejection,
 } from '../../utils/deeplink/genericRequestRejection';
+import {hasAppAuthorizationRequest} from 'verusid-ts-client';
+import {createAuthorizationJob, findAuthorizationJob} from '../../utils/appAuthorization/jobs';
+import {findPreparedDelegatedResponse} from '../../utils/appAuthorization/delegatedOperations';
+import {getAppEncryptionSessionKey} from '../../utils/deeplink/appEncryptionSession';
 
 import {isBottomSheetActive} from '../../hooks/useBottomSheetActivity';
 import {getRequestBackState, RequestNavigationContext} from './useRequestNavigation';
@@ -181,19 +185,51 @@ const DeepLinkSession = (props) => {
 
     const request = new primitives.GenericRequest();
     request.fromBuffer(Buffer.from(deeplinkData, 'hex'));
+    const isAuthorization = hasAppAuthorizationRequest(request);
+
+    assertExperimentalGenericRequestAllowed(request, store.getState());
     setRequestLoadingStep(GENERIC_REQUEST_LOADING_STEPS.NETWORK);
 
     if (signedIn) {
       assertRequestNetworkMatchesAccount(activeAccount, request.isTestnet());
     }
 
+    // A replaced or closed request stops at its next check.
+    const assertActive = () => {
+      if (processGenerationRef.current !== processGeneration) {
+        throw Object.assign(new Error('Deeplink request was canceled or replaced.'), {code: 'SESSION_CHANGED'});
+      }
+    };
+
+    // The authorization handshake verifies the delegate before choosing a user ID.
+    // In particular, a nested gift may provide the user's first identity.
+    const openAuthorization = async () => {
+      const existing = await findAuthorizationJob(request, {assertActive});
+      assertActive();
+
+      if (existing) {
+        props.navigation.replace('AppAuthorizationRequestInfo', {jobId: existing.id});
+        return;
+      }
+
+      await validateGenericRequest(request, {assertActive});
+      assertActive();
+      const job = await createAuthorizationJob(request, {assertActive});
+      assertActive();
+      props.navigation.replace('AppAuthorizationRequestInfo', {jobId: job.id});
+    };
+
+    if (isAuthorization && signedIn) {
+      await openAuthorization();
+      return;
+    }
+
+    // Other explicit app scopes require an active wallet profile.
     const requiresDelegatedUserCheck = isDelegatedSignerRequest(request);
     const requiresUploadSession = request.details.some(detail =>
       detail.getIAddressKey() === primitives.IDENTITY_UPDATE_REQUEST_VDXF_KEY.vdxfid &&
       detail.data.signDataMap?.size > 0,
     );
-    
-    assertExperimentalGenericRequestAllowed(request, store.getState());
 
     setRequestLoadingStep(GENERIC_REQUEST_LOADING_STEPS.SIGNER);
 
@@ -213,10 +249,56 @@ const DeepLinkSession = (props) => {
         },
       });
 
+    if (isAuthorization) {
+      // Signed out: the handshake needs an open wallet on the request's network.
+      const unlockResult = await unlockForDelegatedSigner();
+      if (processGenerationRef.current !== processGeneration) return;
+
+      if (unlockResult.outcome === DELEGATED_SIGNER_GATE_OUTCOMES.NO_MATCHING_PROFILES) {
+        throw createGenericRequestRejectionError(
+          GENERIC_REQUEST_REJECTION_CODES.DELEGATED_SIGNER_NO_WALLET,
+          `Create a ${request.isTestnet() ? 'testnet' : 'mainnet'} profile first, then reopen this link from the app that sent it.`,
+          {requestIsTestnet: request.isTestnet()},
+        );
+      }
+
+      if (unlockResult.outcome === DELEGATED_SIGNER_GATE_OUTCOMES.CANCELLED) {
+        cancel();
+        return;
+      }
+
+      await openAuthorization();
+      return;
+    }
+
+    // A delegated operation that already completed resumes delivery with its
+    // recorded user and exact signed bytes. It never revisits detail handlers
+    // or execution approval, even when its original request has since expired.
+    let prepared = null;
+    let preparedSessionKey;
+    const validateRequest = async () => {
+      if (requiresDelegatedUserCheck) {
+        const sessionKey = getAppEncryptionSessionKey(store.getState());
+        const assertResumeCurrent = () => {
+          assertActive();
+          if (sessionKey !== getAppEncryptionSessionKey(store.getState())) {
+            throw Object.assign(new Error('The wallet changed while restoring this response.'), {code: 'SESSION_CHANGED'});
+          }
+          assertExperimentalGenericRequestAllowed(request, store.getState());
+        };
+        prepared = await findPreparedDelegatedResponse(request, {assertActive: assertResumeCurrent});
+        assertResumeCurrent();
+        preparedSessionKey = sessionKey;
+        if (prepared) return;
+      }
+
+      await validateGenericRequest(request, {assertActive});
+    };
+
     const validationResult = await validateWithDelegatedSignerGate({
       requiresDelegatedSignerCheck: requiresDelegatedUserCheck || requiresUploadSession,
       signedIn,
-      validateRequest: () => validateGenericRequest(request),
+      validateRequest,
       unlockForDelegatedSigner,
     });
 
@@ -237,6 +319,15 @@ const DeepLinkSession = (props) => {
       validationResult.outcome === DELEGATED_SIGNER_GATE_OUTCOMES.CANCELLED
     ) {
       cancel();
+      return;
+    }
+
+    if (prepared) {
+      props.navigation.navigate('GenericRequestComplete', {
+        requestBufferString: deeplinkData,
+        responseBufferString: prepared.response.toBuffer().toString('hex'),
+        appEncryptionSessionKey: preparedSessionKey,
+      });
       return;
     }
 

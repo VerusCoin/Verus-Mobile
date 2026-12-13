@@ -208,6 +208,43 @@ describe('VerusID caller session isolation', () => {
     expect(mockSetUserCoins).not.toHaveBeenCalled();
   });
 
+  it('explains why shared app storage cannot be linked instead of reporting a link', async () => {
+    const {Alert} = require('react-native');
+    // The storage gate leaves the saved identities unchanged and reports false.
+    mockLinkVerusId.mockResolvedValueOnce(false);
+    const props = {
+      route: {
+        params: {
+          friendlyNames: {},
+          ownedByUser: true,
+          verusId: {
+            fullyqualifiedname: 'storage.identity',
+            identity: {identityaddress: 'iStorage'},
+          },
+        },
+      },
+      navigation: {navigate: jest.fn()},
+      setLoading: jest.fn(() => Promise.resolve()),
+      setModalHeight: jest.fn(),
+      setPreventExit: jest.fn(() => Promise.resolve()),
+    };
+
+    await LinkIdentityConfirm(props).submitData();
+
+    expect(mockLinkVerusId).toHaveBeenCalledTimes(1);
+    expect(Alert.alert).toHaveBeenCalledTimes(1);
+    expect(Alert.alert).toHaveBeenCalledWith(
+      'Error',
+      expect.stringMatching(/shared app storage.*Connected Apps.*Add to wallet/),
+    );
+    // No success screen, and nothing is refreshed for a link that was not made.
+    expect(props.navigation.navigate).not.toHaveBeenCalled();
+    expect(mockUpdateVerusIdWallet).not.toHaveBeenCalled();
+    expect(mockSetUserCoins).not.toHaveBeenCalled();
+    expect(props.setPreventExit).toHaveBeenLastCalledWith(false);
+    expect(props.setLoading).toHaveBeenLastCalledWith(false);
+  });
+
   it('does not unlink from account B after an account-A confirmation', async () => {
     const confirmation = deferred();
     const instance = new VerusIdServiceOverview({

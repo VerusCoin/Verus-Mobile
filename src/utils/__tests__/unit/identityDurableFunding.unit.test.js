@@ -137,15 +137,71 @@ describe('submission handoff without delivery acknowledgement', () => {
     expect(mockSendRawTransaction).toHaveBeenCalledTimes(1);
   });
 
-  it('does not mark a failed final validation as submitted after saving the attempt marker', async () => {
-    const beforeSend = jest.fn()
-      .mockResolvedValueOnce(undefined)
-      .mockRejectedValueOnce(new Error('Review changed'));
+  it('checks the review once, after saving the attempt marker, and does not mark a failure as submitted', async () => {
+    const beforeSend = jest.fn().mockRejectedValueOnce(new Error('Review changed'));
     const error = await send({beforeSend}).catch(value => value);
     expect(error.message).toBe('Review changed');
+    expect(beforeSend).toHaveBeenCalledTimes(1);
     expect(error).not.toHaveProperty('submitted');
     expect(persist.mock.calls[1][0].transactions[0].broadcastAttempted).toBe(true);
     expect(mockSendRawTransaction).not.toHaveBeenCalled();
+  });
+
+  it.each(['saved-transaction check', 'final broadcast check', 'deadline'])(
+    'withdraws the attempt marker when the %s refuses before any handoff', async refusedBy => {
+      const refuse = () => { throw new Error('Refused'); };
+      const error = await send({
+        beforeSend: refusedBy === 'saved-transaction check' ? jest.fn(async () => refuse()) : undefined,
+        beforeBroadcast: refusedBy === 'final broadcast check' ? jest.fn(async () => refuse()) : undefined,
+        assertCanBroadcast: refusedBy === 'deadline' ? refuse : undefined,
+      }).catch(value => value);
+
+      expect(error.message).toBe('Refused');
+      expect(error).not.toHaveProperty('submitted');
+      expect(mockSendRawTransaction).not.toHaveBeenCalled();
+      // Saved batch, then the marker, then the marker withdrawn again.
+      expect(persist).toHaveBeenCalledTimes(3);
+      expect(persist.mock.calls[1][0].transactions[0].broadcastAttempted).toBe(true);
+      expect(persist.mock.calls[2][0].transactions[0]).toMatchObject({
+        txid: pendingBroadcast.transactions[0].txid,
+        rawTx: pendingBroadcast.transactions[0].rawTx,
+        status: 'prepared',
+      });
+      expect(persist.mock.calls[2][0].transactions[0]).not.toHaveProperty('broadcastAttempted');
+    },
+  );
+
+  it('keeps the marker of an earlier handoff when a later check refuses', async () => {
+    pendingBroadcast.transactions[0].broadcastAttempted = true;
+    mockGetTransaction.mockResolvedValue({error: {code: -5, message: 'Not found'}});
+    const beforeSend = jest.fn().mockRejectedValueOnce(new Error('Review changed'));
+
+    await expect(send({beforeSend})).rejects.toThrow('Review changed');
+
+    expect(mockSendRawTransaction).not.toHaveBeenCalled();
+    expect(persist).toHaveBeenCalledTimes(2);
+    persist.mock.calls.forEach(([saved]) =>
+      expect(saved.transactions[0].broadcastAttempted).toBe(true));
+  });
+
+  it('reports the refusal when the marker cannot be withdrawn', async () => {
+    persist.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('Storage unavailable'));
+    const beforeSend = jest.fn().mockRejectedValueOnce(new Error('Review changed'));
+
+    await expect(send({beforeSend})).rejects.toThrow('Review changed');
+    expect(persist).toHaveBeenCalledTimes(3);
+    expect(mockSendRawTransaction).not.toHaveBeenCalled();
+  });
+
+  it('keeps the attempt marker once the bytes were handed over', async () => {
+    mockSendRawTransaction.mockRejectedValueOnce(new Error('Connection closed'));
+    const error = await send().catch(value => value);
+
+    expect(error).toMatchObject({code: 'BROADCAST_UNKNOWN', submitted: true});
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect(persist.mock.calls[1][0].transactions[0].broadcastAttempted).toBe(true);
+    expect(error.pendingBroadcast.transactions[0].broadcastAttempted).toBe(true);
   });
 
   it('retains handoff and the accepted result when saving acknowledgement fails', async () => {
@@ -155,6 +211,22 @@ describe('submission handoff without delivery acknowledgement', () => {
     const txid = pendingBroadcast.transactions[0].txid;
     expect(error).toMatchObject({submitted: true, txid, results: [{txid, status: 'submitted'}]});
     expect(mockSendRawTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['deadline', 'deposit'])('checks %s after the final chain validation on retry', async reason => {
+    pendingBroadcast = savedBatch();
+    mockGetTransaction.mockResolvedValue({error: {code: -5}});
+    mockActiveHeight.mockResolvedValue({chainId: 'selected-chain', nextBlockHeight: 100});
+    const beforeBroadcast = jest.fn(async () => {
+      expect(mockActiveHeight).toHaveBeenCalledTimes(2);
+      if (reason === 'deposit') throw new Error('Storage has funds');
+    });
+    await expect(send({
+      resumeSavedTransactions: true, identityContext: {}, beforeBroadcast,
+      assertCanBroadcast: () => { throw new Error('Deadline passed'); },
+    })).rejects.toThrow(reason === 'deposit' ? 'Storage has funds' : 'Deadline passed');
+    expect(beforeBroadcast).toHaveBeenCalledTimes(1);
+    expect(mockSendRawTransaction).not.toHaveBeenCalled();
   });
 });
 

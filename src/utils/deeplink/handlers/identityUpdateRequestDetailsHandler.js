@@ -3,19 +3,15 @@ import {
   createGenericRequestRejectionError,
   GENERIC_REQUEST_REJECTION_CODES,
 } from '../genericRequestRejection';
-import { DefinedKey, IdentityUpdateRequestOrdinalVDXFObject, GenericRequest, GenericResponse, DATA_TYPE_DEFINEDKEY, IDENTITY_CREDENTIAL, fqnToAddress, toIAddress, getDataKey } from "verus-typescript-primitives";
+import { IdentityUpdateRequestOrdinalVDXFObject, GenericRequest, GenericResponse, IDENTITY_CREDENTIAL } from "verus-typescript-primitives";
 import VrpcProvider from '../../vrpc/vrpcInterface';
-import { getBlock } from "../../api/channels/vrpc/requests/getBlock";
-import { getSignatureInfo } from "../../api/channels/vrpc/requests/getSignatureInfo";
 import { getFriendlyNameMap, getIdentity } from "../../api/channels/verusid/callCreators";
 import { getIdentityContent } from "../../api/channels/verusid/requests/getIdentityContent";
 import { getInfo } from "../../api/channels/vrpc/callCreators";
 import { CoinDirectory } from "../../CoinData/CoinDirectory";
-import { getSystemNameFromSystemId } from "../../CoinData/CoinData";
 import { createUpdateIdentityTx, getUpdatableIdentity } from "../../api/channels/verusid/requests/updateIdentity";
-import { convertFqnToDisplayFormat } from "../../fullyqualifiedname";
-import { capitalizeString } from "../../stringUtils";
-import { getKnownVDXFKeyName } from "../../vdxf/vdxfTypeLabels";
+import {getGenericResponseSigner} from "../genericResponse/ensureGenericResponseSigner";
+import {reviewIdentityUpdateNamespaces} from "./identityUpdateNamespaces";
 import {createLocalIdentityUploadCrypto} from '../../identityUpdate/localUploadCrypto';
 import {identityToDisplayJson} from '../../identityUpdate/identityDisplay';
 import {cloneIdentityUpdateRequest} from '../../identityUpdate/cloneRequest';
@@ -55,6 +51,7 @@ const validateRequestEnvelope = details => {
     throw new Error('Invalid identity update request txid.');
   }
 };
+import {getSignedRequestDisplayProps} from './requestDisplayUtils';
 
 /**
  * @param {GenericRequest} request
@@ -167,84 +164,18 @@ export const handleIdentityUpdateRequestDetailsVDXFObject = async (request, resp
     };
   }
 
-  let cmmDataKeys = {};
-
+  let cmmDataKeys;
   try {
-    const signingIAddr = request.signature.identityID.toIAddress();
-    const contentRes = await getIdentityContent(coinObj.system_id, signingIAddr);
-
-    if (contentRes.error) throw new Error(contentRes.error.message);
-    else {
-      const signerIdentity = contentRes.result.identity;
-
-      if (signerIdentity.contentmultimap && signerIdentity.contentmultimap[DATA_TYPE_DEFINEDKEY.vdxfid]) {
-        const definedKeyContent = signerIdentity.contentmultimap[DATA_TYPE_DEFINEDKEY.vdxfid];
-
-        let definedKeyBufs = [];
-
-        if (Array.isArray(definedKeyContent)) definedKeyBufs = definedKeyContent;
-        else definedKeyBufs = [definedKeyContent];
-
-        for (const definedKeyHex of definedKeyBufs) {
-          try {
-            const definedKey = new DefinedKey();
-            definedKey.fromBuffer(Buffer.from(definedKeyHex, 'hex'));
-
-            const iAddr = definedKey.getIAddr();
-            const ns = definedKey.getNameSpaceID();
-
-            if (ns !== signerIdentity.identityaddress) {
-              throw new Error(`Found defined key ${definedKey.vdxfuri} with namespace ${ns} not matching signer ID.`);
-            } else {
-              const splitUri = definedKey.vdxfuri.split("::");
-              const label = splitUri.length > 1 ? splitUri[1] : splitUri[0];
-
-              cmmDataKeys[iAddr] = {
-                vdxfuri: definedKey.vdxfuri,
-                nsid: ns,
-                label: capitalizeString(label.split('.').join(' ')),
-              };
-            }
-          } catch (e) {
-            console.warn(e);
-          }
-        }
-      }
+    ({cmmDataKeys} = await reviewIdentityUpdateNamespaces(
+      request, requestDetails, {systemID: coinObj.system_id, identityID: identityAddress}, getGenericResponseSigner(response),
+    ));
+  } catch (error) {
+    // Redesign: a key the signer may not set fails the same way on every try,
+    // so the screen shows it as a refusal with no retry. Other errors pass through.
+    if (/^(Cannot update with |Invalid fully qualified VDXF key|Invalid VDXF key name)/.test(error?.message || '')) {
+      throw identityUpdateRefusal(error.message);
     }
-  } catch (e) {
-    console.warn(e);
-  }
-
-  if (requestDetails.identity != null) {
-    const cmmKeys = requestDetails.getContentMultiMapKeys();
-    const reqSigner = request.signature.identityID.toAddress();
-
-    for (const key of cmmKeys) {
-      if (key.includes("::")) {
-        const fqnSplit = key.split("::");
-        const fqnNamespace = toIAddress(fqnSplit[0], rootSystem);
-        const dataKey = getDataKey(key, fqnNamespace, toIAddress(rootSystem)).id;
-        const knownVDXFKey = getKnownVDXFKeyName(dataKey);
-
-        if (knownVDXFKey != null) continue;
-
-        if (fqnNamespace !== reqSigner) {
-          throw identityUpdateRefusal(`Cannot update with key not in signer namespace (key namespace is ${fqnSplit[0]}@)`);
-        }
-
-        cmmDataKeys[dataKey] = {
-          vdxfuri: key,
-          nsid: fqnNamespace,
-          label: capitalizeString(fqnSplit[1].split('.').join(' ')),
-        };
-      } else {
-        const knownKeyName = getKnownVDXFKeyName(key);
-
-        if (!knownKeyName) {
-          throw identityUpdateRefusal("Cannot update with unknown key " + key);
-        }
-      }
-    }
+    throw error;
   }
 
   // Detect encrypted credential keys in contentMultiMap
@@ -331,40 +262,12 @@ export const handleIdentityUpdateRequestDetailsVDXFObject = async (request, resp
     };
   }
 
-  const signerSystemID = request.signature.systemID.toIAddress();
-  const signerSystemName = getSystemNameFromSystemId(signerSystemID);
-  const signerIdentityID = request.signature.identityID.toIAddress();
-
-  let signerFqn;
-  let sigtime;
-
-  if (signerSystemName) {
-    const signerCoinObj = CoinDirectory.getBasicCoinObj(signerSystemName);
-    const signedBy = await getIdentity(signerCoinObj.system_id, signerIdentityID);
-    if (signedBy.error) throw new Error(signedBy.error.message);
-
-    signerFqn = convertFqnToDisplayFormat(signedBy.result.fullyqualifiedname);
-
-    const sig = await getSignatureInfo(
-      signerCoinObj.system_id,
-      request.signature.identityID.toIAddress(),
-      request.signature.signatureAsVch.toString('base64')
-    );
-    const sigblock = await getBlock(signerCoinObj.system_id, sig.height);
-    if (sigblock.error) throw new Error(sigblock.error.message);
-    sigtime = sigblock.result.time;
-  } else {
-    signerFqn = request.signature.identityID.toIAddress();
-  }
+  const signer = await getSignedRequestDisplayProps(request);
 
   return {
     displayProps: {
       detailsBufferString: requestDetails.toBuffer().toString('hex'),
-      sigtime,
-      signerFqn,
-      signerSystemID,
-      signerSystemName,
-      signerIdentityID,
+      ...signer,
       subjectIdentity: displaySubjectIdentity,
       // The redesigned review compares requested content with this accumulated content.
       subjectIdentityContent: displaySubjectIdentity,

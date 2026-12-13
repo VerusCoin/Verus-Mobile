@@ -1,3 +1,4 @@
+jest.mock('../../identityManagement/identityFunds', () => ({assertIdentityFundingSource: jest.fn()}));
 const mockCreateUpdateIdentityTx = jest.fn();
 const mockPushUpdateIdentityTx = jest.fn();
 const mockSubmitReviewedIdentityUpdate = jest.fn();
@@ -56,6 +57,16 @@ jest.mock('../../crypto/encryptCredentials', () => ({
 }));
 jest.mock('../../deeplink/genericResponse/ensureGenericResponseSigner', () => ({
   ensureGenericResponseSigner: jest.fn(),
+  getGenericResponseSigner: jest.fn(),
+}));
+jest.mock('../../deeplink/validator/appEncryptionAuthorization', () => ({
+  assertAppEncryptionAuthorization: jest.fn(),
+  scopedRequestContext: (_request, _user, context) => context,
+}));
+jest.mock('../../appAuthorization/controls', () => ({authorizationSource: jest.fn()}));
+jest.mock('../../api/channels/verusid/requests/getIdentityContent', () => ({getIdentityContent: jest.fn()}));
+jest.mock('../../appAuthorization/requestPolicy', () => ({
+  assertNoDirectAuthorizationBucketUpdates: jest.fn(async () => {}),
 }));
 jest.mock('../../vrpc/fundRawTransactionError', () => ({
   showFundRawTransactionErrorAlert: () => false,
@@ -409,5 +420,53 @@ it('allows the replacement request to prepare while an old key prompt is still p
   expect(slide(renderer).props.disabled).toBe(false);
   expect(mockCreateUpdateIdentityTx).toHaveBeenCalledTimes(2);
   expect(Alert.alert).not.toHaveBeenCalled();
+  renderer.unmount();
+});
+
+it('checks the response user’s grant before signing a namespaced update and again before handoff', async () => {
+  const {
+    CompactIAddressObject, DataStringKey, DEFAULT_VERUS_CHAINID, getDataKey,
+    IdentityUpdateRequestDetails, IdentityUpdateRequestOrdinalVDXFObject,
+  } = require('verus-typescript-primitives');
+  const {assertAppEncryptionAuthorization} = require('../../deeplink/validator/appEncryptionAuthorization');
+  const {getGenericResponseSigner} = require('../../deeplink/genericResponse/ensureGenericResponseSigner');
+  const fqn = 'Example.VRSC::public.participant';
+  const app = getDataKey(fqn).namespace;
+  const data = IdentityUpdateRequestDetails.fromCLIJson({
+    name: 'review-subject', parent: DEFAULT_VERUS_CHAINID,
+    contentmultimap: {[fqn]: [{[DataStringKey.vdxfid]: 'Public participant'}]},
+  });
+  const signedDetail = new IdentityUpdateRequestOrdinalVDXFObject({data});
+  const request = {
+    hasAppOrDelegatorID: () => true,
+    appOrDelegatorID: CompactIAddressObject.fromAddress(app),
+    getDelegatorSystemID: () => DEFAULT_VERUS_CHAINID,
+    signature: {identityID: CompactIAddressObject.fromAddress(DEFAULT_VERUS_CHAINID),
+      systemID: CompactIAddressObject.fromAddress(DEFAULT_VERUS_CHAINID)},
+    getDetails: jest.fn(() => signedDetail),
+  };
+  const reviewedDetails = {containsSystem: () => true, systemID: {toAddress: () => 'currency-id'}, toBuffer: () => data.toBuffer()};
+  const user = {identityID: 'response-user', systemID: DEFAULT_VERUS_CHAINID};
+  getGenericResponseSigner.mockReturnValueOnce(user);
+  const {renderer} = setup({}, {request, details: reviewedDetails, detailIndex: 1});
+  await selectSource(renderer);
+  const persist = {txid: 'ab'.repeat(32)};
+  const handoff = jest.fn();
+  mockSubmitReviewedIdentityUpdate.mockImplementationOnce(async ({getKeys, persistSignedTransaction, beforeSend}) => {
+    await getKeys();
+    await persistSignedTransaction(persist);
+    await beforeSend();
+    return handoff();
+  });
+  assertAppEncryptionAuthorization
+    .mockResolvedValueOnce({delegated: true})
+    .mockRejectedValueOnce(new Error('The approved app changed before sending.'));
+  await act(async () => renderer.root.findByType('GradientButton').props.onPress());
+  expect(request.getDetails.mock.calls).toEqual([[1], [1]]);
+  expect(assertAppEncryptionAuthorization).toHaveBeenNthCalledWith(1, request, user,
+    expect.objectContaining({requireDelegatorGrant: true}));
+  expect(assertAppEncryptionAuthorization).toHaveBeenNthCalledWith(2, request, user,
+    expect.objectContaining({requireDelegatorGrant: true, executionStep: 'identity-update:1', executionReceipt: persist}));
+  expect(handoff).not.toHaveBeenCalled();
   renderer.unmount();
 });

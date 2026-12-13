@@ -1,22 +1,39 @@
 import BigNumber from "bignumber.js";
 
-export const validateCurrencyTransferSpendDeltas = ({
+/** Account for everything leaving the payer after the requested outputs and change were verified. */
+export const validateCurrencyTransferSpend = ({
+  validation,
   currency,
-  deltas,
-  feeCurrency,
+  satoshis,
   systemId,
+  transferFees,
+  parentFee,
 }) => {
-  const allowedSpendCurrencies = new Set([
-    currency,
-    feeCurrency == null ? systemId : feeCurrency,
+  const deltas = new Map();
+  const currencies = new Set([
+    currency, systemId, ...Object.keys(transferFees),
+    ...Object.keys(validation.in), ...Object.keys(validation.change),
   ]);
 
-  deltas.forEach((value, currencyId) => {
-    if (
-      !allowedSpendCurrencies.has(currencyId) &&
-      BigNumber(value).isLessThan(0)
-    ) {
-      throw new Error("Can only spend either fee currency or sent currency.");
+  for (const id of currencies) {
+    const debit = BigNumber(validation.in[id] || 0).minus(validation.change[id] || 0);
+    const sent = id === currency ? BigNumber(satoshis) : BigNumber(0);
+    const fee = debit.minus(sent);
+
+    // Only the native currency can pay the parent fee. Other currencies must
+    // return every remaining unit after the explicitly quoted transfer fee.
+    const explicit = BigNumber(transferFees[id]?.toString() || 0);
+    const maximum = id === systemId ? explicit.plus(parentFee) : explicit;
+    if (!fee.isInteger() || !fee.gte(explicit) || !fee.lte(maximum)) {
+      throw new Error(`Funded transaction fee differs from the approved fee for ${id}.`);
     }
-  });
+
+    // Report the wallet's actual debit in each currency. A reserve transfer
+    // includes its explicit fee even when the parent fee is paid separately.
+    validation.sent[id] = sent.toFixed(0);
+    validation.fees[id] = fee.toFixed(0);
+    deltas.set(id, debit.negated());
+  }
+
+  return deltas;
 };

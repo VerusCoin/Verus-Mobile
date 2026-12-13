@@ -1,5 +1,6 @@
 import {createGenericRequestRejectionError, GENERIC_REQUEST_REJECTION_CODES} from './genericRequestRejection';
 import {
+  APP_AUTHORIZATION_REQUEST_VDXF_KEY,
   APP_ENCRYPTION_REQUEST_VDXF_KEY,
   DATA_PACKET_REQUEST_VDXF_KEY,
   IDENTITY_UPDATE_REQUEST_VDXF_KEY,
@@ -16,6 +17,7 @@ export const createExperimentalRequestDisabledError = () =>
   );
 
 export const EXPERIMENTAL_GENERIC_REQUEST_DETAIL_KEYS = [
+  APP_AUTHORIZATION_REQUEST_VDXF_KEY.vdxfid,
   IDENTITY_UPDATE_REQUEST_VDXF_KEY.vdxfid,
   APP_ENCRYPTION_REQUEST_VDXF_KEY.vdxfid,
   USER_DATA_REQUEST_VDXF_KEY.vdxfid,
@@ -38,6 +40,7 @@ export const hasExperimentalGenericRequestDetails = request =>
     isExperimentalGenericRequestDetailKey(detail.getIAddressKey()),
   );
 
+/** With Experimental deeplinks off the wallet honours no experimental detail type. */
 export const assertExperimentalGenericRequestAllowed = (request, state) => {
   if (
     !isExperimentalGenericRequestsEnabled(state) &&

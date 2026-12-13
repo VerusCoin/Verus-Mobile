@@ -10,6 +10,7 @@ import {buildUserDataResponse} from '../../../utils/deeplink/userData/buildUserD
 import {ensureGenericResponseSigner} from '../../../utils/deeplink/genericResponse/ensureGenericResponseSigner';
 import {createRequestSessionGuard} from '../../../utils/deeplink/requestSessionGuard';
 import useDataRequestIdentity from '../components/RequestReview/useDataRequestIdentity';
+import {assertAppEncryptionAuthorization, scopedRequestContext} from '../../../utils/deeplink/validator/appEncryptionAuthorization';
 import useDataReviewConsent from '../components/RequestReview/useDataReviewConsent';
 import DataRequestReview, {
   DataReviewLoading,
@@ -142,6 +143,13 @@ const UserDataRequestInfoContent = props => {
     setProcessing(true);
     setError(null);
     try {
+      if (request.hasAppOrDelegatorID()) {
+        const user = {identityID: identity.selectedIdentity.iAddress, systemID: identity.coinObj.system_id};
+        await assertAppEncryptionAuthorization(request, user, {
+          ...scopedRequestContext(request, user), executionStep: `user-data:${detailIndex}`,
+        });
+      }
+
       const updatedResponse = new GenericResponse();
       if (response?.details?.length)
         updatedResponse.fromBuffer(response.toBuffer(), 0);

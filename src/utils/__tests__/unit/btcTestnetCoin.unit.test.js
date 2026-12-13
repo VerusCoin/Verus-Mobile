@@ -20,6 +20,11 @@ jest.mock('axios', () => {
 });
 jest.mock('../../api/channels/electrum/requests/getUnspent', () => ({
   getUnspentFormatted: jest.fn(),
+  // The preflight re-verifies the chosen inputs. The listed inputs already
+  // carry their verification results.
+  verifyUtxos: jest.fn(async (coin, utxoList) => ({
+    utxoList, rejected: [], unshieldedFunds: require('bignumber.js').BigNumber(0),
+  })),
 }));
 jest.mock('../../auth/authBox', () => ({requestPrivKey: jest.fn()}));
 jest.mock('../../../../env/index', () => ({
