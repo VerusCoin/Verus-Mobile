@@ -1388,7 +1388,7 @@ function AppConnectRequestContent({route, navigation}) {
       rows.push(<FactRow key="gift" label="Gift from the app" value={`${giftTotal.amount} ${giftTotal.name}`} />);
     }
     // Name the storage VerusIDs this payment binds, on the network it pays on.
-    // A gift "To <storage>" row below already names its own storage.
+    // A gift "To shared storage" row below already names its own storage.
     const giftStorageIDs = new Set((giftAllocation?.storage || []).map(allocation => allocation.identityID));
     const boundStorage = [...new Set(storageBindings
       .filter(binding => binding.storageIdentity &&
@@ -1406,15 +1406,24 @@ function AppConnectRequestContent({route, navigation}) {
       rows.push(<FactRow key="fee" label="Network fee" value="None" />);
     }
     if (giftAllocation) {
+      // Amount by role, then the VerusID it goes to as the value, as the legacy
+      // review did. A long name in the label ("To x.AUD.VRSCTEST@") wrapped to
+      // three lines next to the amount.
       giftAllocation.storage.forEach(allocation => rows.push(
         <FactRow
           key={`storage:${allocation.identityID}`}
-          label={`To ${identityName(allocation.identityID, feeReview.systemID)}`}
+          label="App storage"
           value={`${allocation.coins} ${ticker}`}
+        />,
+        <FactRow
+          key={`storage-to:${allocation.identityID}`}
+          label="To shared storage"
+          value={identityName(allocation.identityID, feeReview.systemID)}
         />,
       ));
       rows.push(
-        <FactRow key="reserve" label={`To ${reserveName}`} value={`${giftAllocation.reserve.coins} ${ticker}`} />,
+        <FactRow key="reserve" label="Your reserve" value={`${giftAllocation.reserve.coins} ${ticker}`} />,
+        <FactRow key="reserve-to" label="To your identity" value={reserveName} />,
       );
     } else {
       rows.push(<FactRow key="paid" label="Paid from" value={paidFromGift ? 'The gift' : 'Wallet funds'} />);
