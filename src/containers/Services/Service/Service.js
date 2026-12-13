@@ -13,14 +13,14 @@ import VerusIdService from '../ServiceComponents/VerusIdService/VerusIdService';
 import WyreService from '../ServiceComponents/WyreService/WyreService';
 import PbaasPreconvertService from '../ServiceComponents/PbaasPreconvertService/PbaasPreconvertService';
 import GiftCardService from '../ServiceComponents/GiftCardService/GiftCardService';
-import LinkedAppInstances from '../../DeepLink/LinkedAppInstances/LinkedAppInstances';
+import ConnectedApps from '../../DeepLink/ConnectedApps/ConnectedApps';
 
 const SERVICE_COMPONENTS = {
   [WYRE_SERVICE_ID]: WyreService,
   [VERUSID_SERVICE_ID]: VerusIdService,
   [PBAAS_PRECONVERT_SERVICE_ID]: PbaasPreconvertService,
   [GIFT_CARD_SERVICE_ID]: GiftCardService,
-  [CONNECTED_APPS_SERVICE_ID]: LinkedAppInstances,
+  [CONNECTED_APPS_SERVICE_ID]: ConnectedApps,
 };
 const SERVICES_OVERVIEW_ROUTE = 'Services';
 

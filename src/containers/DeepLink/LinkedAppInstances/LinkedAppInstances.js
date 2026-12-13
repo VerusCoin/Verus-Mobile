@@ -370,14 +370,12 @@ export default function LinkedAppInstances({navigation}) {
       if (navigation.getState()?.routeNames.includes('IdentityManagement')) {
         navigation.navigate('IdentityManagement', params);
       } else {
+        // Redesign route: Home tabs > Identity tab > IdentityManagement.
         navigation.navigate('SignedInStack', {
-          screen: 'MainStack',
+          screen: 'Home',
           params: {
-            screen: 'Home',
-            params: {
-              screen: 'ServicesHome',
-              params: {screen: 'IdentityManagement', params},
-            },
+            screen: 'IdentityTab',
+            params: {screen: 'IdentityManagement', params},
           },
         });
       }

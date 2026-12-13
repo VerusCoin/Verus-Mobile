@@ -1,9 +1,12 @@
+import { unstable_batchedUpdates } from 'react-native';
 import { refreshCoinIntervals } from '../../../actionDispatchers'
 import {
   PRE_DATA,
   SYNCING,
   POST_SYNC,
   API_GET_INFO,
+  API_GET_BALANCES,
+  VRPC,
   DLIGHT_PRIVATE,
   IS_PBAAS
 } from "../../../../utils/constants/intervalConstants";
@@ -18,6 +21,12 @@ import {
 import { DEFAULT_COIN_UPDATE_PARAMS } from '../../../../utils/constants/defaultUpdateParams';
 import { coinsList } from '../../../../utils/CoinData/CoinsList';
 import { IS_PBAAS_CHAIN } from '../../../../utils/constants/currencies';
+import Store from '../../../../store';
+
+const isPbaasChain = coin =>
+  coin.tags.includes(IS_PBAAS) &&
+  coin.system_options != null &&
+  (coin.system_options & IS_PBAAS_CHAIN) === IS_PBAAS_CHAIN;
 
 const getAllSeenSystemsForCoin = (coinObj, activeCoinsForUser) => {
   const allSeenSystems = [
@@ -27,10 +36,8 @@ const getAllSeenSystemsForCoin = (coinObj, activeCoinsForUser) => {
   if (coinObj.tags.includes(IS_PBAAS) && activeCoinsForUser != null) {
     for (const coin of activeCoinsForUser) {
       if (
-        coin.tags.includes(IS_PBAAS) &&
+        isPbaasChain(coin) &&
         !allSeenSystems.includes(coin.system_id) &&
-        coin.system_options != null &&
-        (coin.system_options & IS_PBAAS_CHAIN) === IS_PBAAS_CHAIN &&
         !!coin.testnet === !!coinObj.testnet
       ) {
         allSeenSystems.push(coin.system_id);
@@ -47,13 +54,47 @@ export const activateChainLifecycle = (coinObj, activeCoinsForUser) => {
   refreshCoinIntervals(coinObj, {[API_GET_INFO]: {update_expired_oncomplete: getInfoOnComplete}}, DEFAULT_COIN_UPDATE_PARAMS, allSeenSystems)
 }
 
-export const refreshActiveChainLifecycles = (activeCoinsForUser) => {
-  for (let i = 0; i < activeCoinsForUser.length; i++) {
-    const coinObj = activeCoinsForUser[i];
+// The VRPC channel can finish after the sign-in loop activated the coin. A
+// second activation resets every tracker and reads all data again, so it runs
+// only when the trackers miss a channel of a watched VRPC address (PR 266
+// audit row 1). Upstream activates in the sign-in loop only.
+export const activateChainLifecycleForVrpcAddresses = (coinObj, activeCoinsForUser) => {
+  const state = Store.getState();
+  const tracker = state.updates.coinUpdateTracker[coinObj.id]?.[API_GET_BALANCES];
+  const addresses = Object.keys(state.channelStore_vrpc?.watchedAddresses?.[coinObj.id] || {});
+  const systems = getAllSeenSystemsForCoin(coinObj, activeCoinsForUser);
+  const missing = tracker == null || addresses.some(address => systems.some(system =>
+    !tracker.channels?.includes(`${VRPC}.${address}.${system}`)));
 
-    activateChainLifecycle(coinObj, activeCoinsForUser);
-  }
+  if (missing) activateChainLifecycle(coinObj, activeCoinsForUser);
+};
+
+export const refreshActiveChainLifecycles = (activeCoinsForUser) => {
+  unstable_batchedUpdates(() => {
+    for (let i = 0; i < activeCoinsForUser.length; i++) {
+      const coinObj = activeCoinsForUser[i];
+
+      activateChainLifecycle(coinObj, activeCoinsForUser);
+    }
+  });
 }
+
+// The list is the post-change list. Removed coins have already been cleared.
+export const refreshLifecyclesAfterAssetChange = (changedCoin, activeCoinsForUser) => {
+  const activeCoin = activeCoinsForUser.find(coin => coin.id === changedCoin.id);
+  const otherCoins = activeCoinsForUser.filter(coin => coin.id !== changedCoin.id);
+  const changesSeenSystems = isPbaasChain(changedCoin) && otherCoins.some(coin =>
+    coin.tags.includes(IS_PBAAS) &&
+    !!coin.testnet === !!changedCoin.testnet &&
+    !getAllSeenSystemsForCoin(coin, otherCoins).includes(changedCoin.system_id),
+  );
+
+  if (changesSeenSystems) {
+    refreshActiveChainLifecycles(activeCoinsForUser);
+  } else if (activeCoin) {
+    unstable_batchedUpdates(() => activateChainLifecycle(activeCoin, activeCoinsForUser));
+  }
+};
 
 export const captureLifecycleTimers = state =>
   captureLifecycleIntervalIds(state);

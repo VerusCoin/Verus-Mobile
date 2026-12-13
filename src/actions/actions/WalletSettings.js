@@ -8,8 +8,20 @@ import {
   loadSettings,
   storeSettings
 } from '../../utils/asyncStore/asyncStore';
+import {
+  normalizeGeneralWalletSettings,
+  normalizeSettings,
+} from '../../utils/settings/settingsDefaults';
 import store from '../../store/index'
+import {
+  WALLET_UI_SETTINGS_FIELDS,
+  removeWalletUiAccount,
+} from '../../utils/asyncStore/walletUiStorage'
 //TODO: Maybe dispatch from here instead of VerusMobile main file
+
+let generalSettingsSaveQueue = Promise.resolve()
+let queuedGeneralSettingsChanges = null
+let queuedGeneralSettingsSaveCount = 0
 
 /**
  * Fetches the wallet settings state from Async Storage and returns a promise that 
@@ -19,7 +31,7 @@ export const initSettings = () => {
   return new Promise((resolve, reject) => {
     loadSettings()
     .then(res => {
-      resolve(setAllSettings(res))
+      resolve(setAllSettings(normalizeSettings(res)))
     })
     .catch(err => reject(err))
   })
@@ -31,11 +43,14 @@ export const initSettings = () => {
  * @param {Object} stateChanges State changes to be made to settings
  */
 export const saveAllSettings = (stateChanges) => {
-  const settings = {...store.getState().settings, ...stateChanges}
+  const settings = normalizeSettings({
+    ...store.getState().settings,
+    ...stateChanges,
+  })
   return new Promise((resolve, reject) => {
     storeSettings(settings)
     .then(res => {
-      resolve(setAllSettings(res))
+      resolve(setAllSettings(normalizeSettings(res)))
     })
     .catch(err => reject(err))
   })
@@ -87,14 +102,54 @@ export const saveBuySellSettings = (stateChanges, userID) => {
  * @param {Object} stateChanges Changes to be made to the general setting state,
  */
 export const saveGeneralSettings = (stateChanges) => {
-  const settingsState = store.getState().settings
-  const generalWalletSettings = {...settingsState.generalWalletSettings, ...stateChanges}
+  const pendingStateChanges = {...stateChanges}
+  queuedGeneralSettingsSaveCount += 1
 
-  return new Promise((resolve, reject) => {
-    storeSettings({...settingsState, generalWalletSettings})
-    .then(() => {
-      resolve(setGeneralWalletSettingsState(generalWalletSettings))
+  const saveOperation = generalSettingsSaveQueue.then(async () => {
+    const settingsState = store.getState().settings
+    const generalWalletSettings = normalizeGeneralWalletSettings({
+      ...settingsState.generalWalletSettings,
+      ...(queuedGeneralSettingsChanges || {}),
+      ...pendingStateChanges,
     })
-    .catch(err => reject(err))
+
+    await storeSettings({...settingsState, generalWalletSettings}, {
+      walletUiRequired: WALLET_UI_SETTINGS_FIELDS.some((field) => field in pendingStateChanges),
+    })
+    queuedGeneralSettingsChanges = {
+      ...(queuedGeneralSettingsChanges || {}),
+      ...pendingStateChanges,
+    }
+
+    return setGeneralWalletSettingsState(generalWalletSettings)
   })
+
+  generalSettingsSaveQueue = saveOperation.catch(() => undefined)
+
+  return saveOperation.finally(() => {
+    queuedGeneralSettingsSaveCount -= 1
+
+    if (queuedGeneralSettingsSaveCount === 0) {
+      queuedGeneralSettingsChanges = null
+    }
+  })
+}
+
+/**
+ * Removes one profile from the per-account display choices (card stacks,
+ * VerusID card colors, last sign-in time) in Redux and in the saved record.
+ * The saved record is changed directly, so a profile that Redux does not hold
+ * (for example after a failed read) is removed too.
+ */
+export const deleteAccountWalletUiSettings = async (accountHash) => {
+  const settings = store.getState().settings
+  const generalWalletSettings = {...settings.generalWalletSettings}
+  WALLET_UI_SETTINGS_FIELDS.forEach((field) => {
+    const byAccount = generalWalletSettings[field]
+    if (byAccount == null || !Object.prototype.hasOwnProperty.call(byAccount, accountHash)) return
+    const {[accountHash]: _removed, ...rest} = byAccount
+    generalWalletSettings[field] = rest
+  })
+  store.dispatch(setAllSettings(normalizeSettings({...settings, generalWalletSettings})))
+  await removeWalletUiAccount(accountHash)
 }

@@ -1,4 +1,4 @@
-import { ADDRESS_BLOCKLIST_FROM_WEBSERVER, LOADING_ACCOUNT, VALIDATING_ACCOUNT } from "../../../../utils/constants/constants";
+import { LOADING_ACCOUNT, VALIDATING_ACCOUNT } from "../../../../utils/constants/constants";
 import { signIntoAuthenticatedAccount, signOut } from "../../../actionCreators";
 import { COIN_MANAGER_MAP, fetchActiveCoins, setUserCoins } from "../../coins/Coins";
 import {
@@ -13,9 +13,12 @@ import { setServiceStored } from "../../services/creators/services";
 import { resetServices } from '../../services/dispatchers/services';
 import { fetchUsers, validateLogin } from "../../UserData";
 import { initSettings, saveGeneralSettings } from "../../WalletSettings";
+import { WALLET_UI_NOT_SAVED } from "../../../../utils/asyncStore/walletUiStorage";
 import { DISABLED_CHANNELS } from '../../../../../env/index'
 import store from "../../../../store";
 import { getAddressBlocklistFromServer } from "../../../../utils/api/channels/general/addressBlocklist/getAddressBlocklist";
+import { normalizeLastOpenedAccountTimestamps } from "../../../../utils/account/accountActivity";
+import {getAccountNetworkKey} from '../../../../utils/account/accountNetwork';
 import {loadServiceStoredDataForUser} from '../../../../utils/asyncStore/serviceStoredDataStorage';
 import {initSession} from '../../../../utils/auth/authBox';
 import {removeSessionCredential} from '../../../../utils/keychain/keychain';
@@ -298,8 +301,8 @@ export const awaitPendingAccountTeardowns = async () => {
 export const initializeAccountData = async (
   account,
   password,
-  makeDefault = false,
   setInitStep = () => {},
+  alertOnFail = true,
   initializationId = beginAccountInitialization(),
 ) => {
   const startingSessionScope = captureSessionScope(store.getState());
@@ -313,7 +316,12 @@ export const initializeAccountData = async (
   };
 
   setInitStep(VALIDATING_ACCOUNT);
-  const accountAuthenticator = await validateLogin(account, password, true);
+  const accountAuthenticator = await validateLogin(
+    account,
+    password,
+    true,
+    alertOnFail,
+  );
   assertInitializationActive();
 
   if (accountAuthenticator) {
@@ -323,12 +331,26 @@ export const initializeAccountData = async (
     );
     assertInitializationActive();
 
-    if (makeDefault) {
+    const generalWalletSettings =
+      store.getState().settings.generalWalletSettings;
+    const lastOpenedAccountTimestamps = {
+      ...normalizeLastOpenedAccountTimestamps(
+        generalWalletSettings.lastOpenedAccountTimestamps,
+      ),
+      [account.accountHash]: Date.now(),
+    };
+
+    try {
       await saveGeneralSettings({
-        defaultAccount: account.accountHash,
+        lastOpenedAccountTimestamps,
+        lastWalletNetwork: getAccountNetworkKey(account),
       });
-      assertInitializationActive();
+    } catch (error) {
+      // The sign-in time is a display choice; it must not block a sign-in.
+      if (error?.code !== WALLET_UI_NOT_SAVED) throw error;
+      console.warn('Could not save the sign-in time.', error.message);
     }
+    assertInitializationActive();
 
     const coinList = await fetchActiveCoins();
     assertInitializationActive();
@@ -343,8 +365,6 @@ export const initializeAccountData = async (
     store.dispatch(settingsAction);
 
     try {
-      const { addressBlocklist } = store.getState().settings.generalWalletSettings;
-
       const fetchedBlocklist = await getAddressBlocklistFromServer();
       assertInitializationActive();
       const currentBlocklist = [];
@@ -529,8 +549,8 @@ export const clearActiveAccountLifecycles = (
 export const refreshAccountData = async (
   accountHash,
   password,
-  makeDefault = false,
-  setInitStep = () => {}
+  setInitStep = () => {},
+  alertOnFail = true,
 ) => {
   const initializationId = beginAccountInitialization();
   await clearActiveAccountLifecycles();
@@ -545,8 +565,8 @@ export const refreshAccountData = async (
   return await initializeAccountData(
     newAccount,
     password,
-    makeDefault,
     setInitStep,
+    alertOnFail,
     initializationId,
   );
 };

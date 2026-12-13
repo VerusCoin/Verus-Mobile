@@ -31,6 +31,12 @@ import { encryptCredentialToDescriptor } from "./encryptDataDescriptor";
 import {cloneIdentityUpdateRequest} from "../identityUpdate/cloneRequest";
 import {assertNoAppAuthorizationCredentials} from '../appAuthorization/requestPolicy';
 
+// Codes for the screen. The messages stay for logs and existing callers.
+export const CREDENTIAL_ERROR_CODES = {
+  NO_PRIVATE_ADDRESS: 'CREDENTIAL_NO_PRIVATE_ADDRESS',
+  PRIVATE_ADDRESS_MISMATCH: 'CREDENTIAL_PRIVATE_ADDRESS_MISMATCH',
+};
+
 /**
  * Offline replication of C++ CCrossChainRPCData::GetConditionID(uint160, uint256).
  * Produces the same result as: getvdxfid "vrsc::identity.credential" '{"uint256":"<ivkHex>"}'
@@ -58,7 +64,10 @@ export const deriveCredentialSelfChannel = async (systemId, subjectIdentity, coi
   const identity = subjectIdentity.identity || subjectIdentity;
 
   if (!identity.privateaddress) {
-    throw new Error('Identity must have a z-address (private address) to store encrypted credentials.');
+    throw Object.assign(
+      new Error('Identity must have a z-address (private address) to store encrypted credentials.'),
+      {code: CREDENTIAL_ERROR_CODES.NO_PRIVATE_ADDRESS},
+    );
   }
 
   const keyMaterial = await getKeyMaterial(systemId, context);
@@ -67,10 +76,10 @@ export const deriveCredentialSelfChannel = async (systemId, subjectIdentity, coi
   assertActive();
 
   if (!derivedAddress || derivedAddress !== identity.privateaddress) {
-    throw new Error(
+    throw Object.assign(new Error(
       'The z-address on this identity does not match the z-address linked to your account. ' +
       'Credential encryption requires the identity’s z-address to be derived from the same seed as your account’s shielded (Z) address.',
-    );
+    ), {code: CREDENTIAL_ERROR_CODES.PRIVATE_ADDRESS_MISMATCH});
   }
 
   const idHex = Buffer.from(fromBase58Check(identity.identityaddress).hash).toString('hex');

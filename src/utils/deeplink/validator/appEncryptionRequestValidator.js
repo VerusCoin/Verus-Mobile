@@ -12,6 +12,10 @@ import {
   I_ADDR_VERSION,
 } from "verus-typescript-primitives";
 import { BN } from "bn.js";
+import {
+  createGenericRequestRejectionError,
+  GENERIC_REQUEST_REJECTION_CODES,
+} from "../genericRequestRejection";
 
 const MAX_NATIVE_INDEX = new BN("2147483647");
 
@@ -55,7 +59,8 @@ export const validateAppEncryptionRequestDetails = async (request, details, deta
 
   // Viewing keys are sensitive too; every channel response must be encrypted.
   if (!details.hasEncryptResponseToAddress()) {
-    throw new Error(
+    throw createGenericRequestRejectionError(
+      GENERIC_REQUEST_REJECTION_CODES.PLAINTEXT_RESPONSE_UNSUPPORTED,
       "App encryption requests must specify encryptResponseToAddress.",
     );
   }
@@ -67,11 +72,11 @@ export const validateAppEncryptionRequestDetails = async (request, details, deta
   }
 
   // Nested targets only need a valid identity identifier, not an on-chain record.
-  if (details.hasDerivationID()) {
+  if (details.hasSecondaryDerivationID()) {
     try {
-      decodeDestination(details.derivationID.toIAddress(), I_ADDR_VERSION);
+      decodeDestination(details.secondaryDerivationID.toIAddress(), I_ADDR_VERSION);
     } catch (e) {
-      throw new Error("Invalid derivationID: " + (e.message || "unable to parse i-address"));
+      throw new Error("Invalid secondaryDerivationID: " + (e.message || "unable to parse i-address"));
     }
   }
 };

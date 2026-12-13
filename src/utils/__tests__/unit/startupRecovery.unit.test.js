@@ -3,6 +3,8 @@ jest.mock('../../../components/Modal', () => () => null)
 jest.mock('../../../components/Alert', () => () => null)
 jest.mock('../../../components/SendModal/SendModal', () => () => null)
 jest.mock('../../../components/LoadingModal/LoadingModal', () => () => null)
+jest.mock('../../../components/StartupCover', () => () => null)
+jest.mock('../../../components/WalletUnlockCoordinator', () => () => null)
 jest.mock('../../../actions/actionCreators', () => ({
   fetchUsers: jest.fn(),
   loadServerVersions: jest.fn(),
@@ -13,6 +15,8 @@ jest.mock('../../../actions/actionCreators', () => ({
   requestSeedData: jest.fn(),
   initNotifications: jest.fn(),
   initInstanceKey: jest.fn(),
+  // Startup steps outside the PR 269 fixture, so its success-path cases run.
+  setBalanceVisibility: jest.fn(),
 }))
 jest.mock('../../../actions/actionDispatchers', () => ({
   activateKeyboardListener: jest.fn(),
@@ -24,6 +28,7 @@ jest.mock('../../CoinData/CoinData', () => ({
 jest.mock('../../CoinData/CoinDirectory', () => ({
   CoinDirectory: {
     setVrpcOverrides: jest.fn(),
+    setTestnetEnvironment: jest.fn(),
     populateEthereumContractDefinitionsFromStorage: jest.fn(),
     populatePbaasCurrencyDefinitionsFromStorage: jest.fn(),
   },
@@ -49,6 +54,8 @@ jest.mock('../../keychain/secureStore', () => ({
 jest.mock('../../asyncStore/authDataStorage', () => ({
   recoverPasswordMigration: jest.fn(),
 }))
+jest.mock('../../asyncStore/legacyPlainKeys', () => ({removeLegacyPlainKeys: jest.fn()}))
+jest.mock('../../asyncStore/balancePrivacyStorage', () => ({readBalanceVisibility: jest.fn()}))
 jest.mock('@react-navigation/native', () => ({
   NavigationContainer: ({children}) => children,
 }))
@@ -145,9 +152,14 @@ describe('startup recovery', () => {
     const startupError = new Error('storage unavailable')
     const component = new VerusMobile({dispatch: jest.fn()})
     component.setLoading = jest.fn()
+    component.setState = jest.fn()
+    jest.spyOn(Alert, 'alert').mockImplementation(() => {})
+
     await expect(component.initializeStorage(Promise.reject(startupError))).resolves.toBe(false)
 
-    expect(Alert.alert).toHaveBeenCalledWith('Error', startupError.message)
+    // The startup screen shows the error instead of an alert.
+    expect(component.setState).toHaveBeenCalledWith({startupError: startupError.message})
+    expect(Alert.alert).not.toHaveBeenCalled()
     expect(component.setLoading).toHaveBeenCalledWith(false)
   })
 
@@ -216,10 +228,31 @@ describe('startup recovery', () => {
     await flush()
     expect(updateDeeplinkUrl).not.toHaveBeenCalled()
 
+    // The redesign shows the failure on the startup screen (StartupCover reads
+    // state.startupError) instead of an alert. The component is not mounted here.
+    component.setState = jest.fn(update => Object.assign(component.state, update))
     pendingHeaders.reject(startupError)
     await flush()
 
-    expect(Alert.alert).toHaveBeenCalledWith('Error', startupError.message)
+    expect(component.setState).toHaveBeenCalledWith({ startupError: startupError.message })
+    // What render() hands the screen: the cover modal is visible and carries
+    // the stored error (StartupCover shows its fixed "couldn't finish opening" text).
+    const StartupCover = require('../../../components/StartupCover')
+    const found = []
+    const visible = []
+    const walk = node => {
+      if (Array.isArray(node)) return node.forEach(walk)
+      if (!node || typeof node !== 'object' || !node.props) return
+      if ('visible' in node.props) visible.push(node.props.visible)
+      if (node.type === StartupCover || node.type === StartupCover.default) found.push(node)
+      walk(node.props.children)
+    }
+    component.props = {...component.props, sendModal: {}, loadingModal: {}, accountsLength: 0, signedIn: false}
+    walk(component.render())
+    expect(visible).toContain(true)
+    expect(found).toHaveLength(1)
+    expect(found[0].props.startupError).toBe(startupError.message)
+    expect(Alert.alert).not.toHaveBeenCalled()
     expect(component.setLoading).toHaveBeenCalledWith(false)
     expect(updateDeeplinkUrl).not.toHaveBeenCalled()
   })

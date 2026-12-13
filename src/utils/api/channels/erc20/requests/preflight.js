@@ -1,3 +1,4 @@
+import {preflightPlainSend} from '../../../../web3/preflightPlainSend';
 import { ethers } from "ethers"
 import { getWeb3ProviderForNetwork } from '../../../../web3/provider'
 import { ERC20, ETH } from "../../../../constants/intervalConstants"
@@ -54,6 +55,7 @@ import { BN } from "bn.js";
 import { getStandardEthBalance } from "../../eth/callCreator";
 import { ECPair, networks } from "@bitgo/utxo-lib";
 import { cleanEthersErrorMessage } from "../../../../errors";
+import { lookupError, lookupErrorFields } from "../../../errors/lookupErrors";
 import { I_ADDRESS_VERSION } from "../../../../constants/constants";
 import store from "../../../../../store";
 
@@ -62,6 +64,12 @@ export const txPreflight = async (coinObj, activeUser, address, amount, params) 
   try {
     const Web3Provider = getWeb3ProviderForNetwork(coinObj.network);
     const { minGasPriceGwei } = store.getState().settings.generalWalletSettings;
+    if (params?.networkFee) {
+      return await preflightPlainSend({
+        coinObj, activeUser, address, amount, params, web3: Web3Provider,
+        minGasPriceGwei, isToken: true,
+      });
+    }
     
     const fromAddress = activeUser.keys[coinObj.id][ERC20].addresses[0]
     const signer = new ethers.VoidSigner(fromAddress, Web3Provider.InfuraProvider)
@@ -203,7 +211,9 @@ export const preflightBridgeTransfer = async (coinObj, channelId, activeUser, ou
       // i-address
       const mappedCurrencyRes = await getCurrency(systemId, mapto);
 
-      if (mappedCurrencyRes.error) throw new Error(mappedCurrencyRes.error.message);
+      if (mappedCurrencyRes.error) {
+        throw lookupError(mappedCurrencyRes.error.message, mappedCurrencyRes.error, {currencyName: mapto});
+      }
       else {
         if (mappedCurrencyRes.result.currencyid !== currencyId(mapto)) {
           throw new Error("Currency definition does not match the requested mapping.");
@@ -300,7 +310,9 @@ export const preflightBridgeTransfer = async (coinObj, channelId, activeUser, ou
       // secondreserveid
       const convertToRes = await getCurrency(systemId, convertto);
 
-      if (convertToRes.error) throw new Error(convertToRes.error.message);
+      if (convertToRes.error) {
+        throw lookupError(convertToRes.error.message, convertToRes.error, {currencyName: convertto});
+      }
       else {
         const converterDefinition = convertToRes.result;
         const targetCurrency = converterDefinition.currencyid;
@@ -567,7 +579,8 @@ export const preflightBridgeTransfer = async (coinObj, channelId, activeUser, ou
   } catch(e) {
     return {
       err: true,
-      result: cleanEthersErrorMessage(e.message)
+      result: cleanEthersErrorMessage(e.message),
+      ...lookupErrorFields(e),
     }
   }
 }

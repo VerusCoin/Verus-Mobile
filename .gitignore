@@ -49,6 +49,9 @@ node_modules/
 npm-debug.log
 yarn-error.log
 
+# Local pnpm store
+/.pnpm-store/
+
 # BUCK
 buck-out/
 \.buckd/
@@ -76,6 +79,9 @@ keystore.properties
 # Local package/cache and dependency-inspection artifacts
 /.pnpm-store/
 /androidx/
+
+# Local PR review documents and evidence
+/docs/pr-266-review/
 
 # CocoaPods
 /ios/Pods/
@@ -130,3 +136,6 @@ android/app/src/main/res/mipmap-xxhdpi/ic_launcher_monochrome.png
 android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_background.png
 android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png
 android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_monochrome.png
+
+# Local Kotlin compiler session cache
+android/.kotlin/

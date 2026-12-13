@@ -25,6 +25,8 @@ import {signUpdateIdentityTx} from '../api/channels/verusid/requests/updateIdent
 
 const fail = (code, message) => Object.assign(new Error(message), {code});
 
+export const IDENTITY_UPDATE_INPUTS_SPENT = 'INPUTS_SPENT';
+
 // Guards last only as long as an open review. No request or signed bytes are saved.
 const inFlight = new Set();
 const submissionAttempts = new WeakMap();
@@ -691,11 +693,19 @@ export const inspectIdentityUpdateContext = async (context, built, options = {})
 
   inputs.forEach((input, index) => {
     const unspent = result(responses[1 + addresses.length + index]);
-    if (!unspent)
-      throw fail(
-        'REVIEW_CHANGED',
-        'An approved transaction input is no longer available.',
+    if (!unspent) {
+      // Redesign flag only: the identity output is spent but not confirmed
+      // yet, usually by an earlier update of this VerusID that waits for a block.
+      const identityInputSpent = approvedIdentities(approval).some(identity =>
+        input.txid === identity.txid && input.outputIndex === identity.outputIndex);
+      throw Object.assign(
+        fail(
+          'REVIEW_CHANGED',
+          'An approved transaction input is no longer available.',
+        ),
+        identityInputSpent ? {identityInputSpent} : {},
       );
+    }
     assertIdentityUpdateInputMaturity(approval, input, unspent);
   });
 

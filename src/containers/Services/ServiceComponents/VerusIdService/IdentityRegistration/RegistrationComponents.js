@@ -6,7 +6,6 @@ import {useHeaderHeight} from '@react-navigation/elements';
 import Icon from 'react-native-vector-icons/MaterialCommunityIcons';
 import {CoinDirectory} from '../../../../../utils/CoinData/CoinDirectory';
 import Colors from '../../../../../globals/colors';
-import {buttonLabel, roundedButton} from '../../../../../styles/buttons.styles';
 import {formatRegistrationAmount, registrationCostRows, identityLabel, registrationState} from './presentation';
 
 export const registrationStyles = StyleSheet.create({
@@ -30,8 +29,8 @@ export const registrationStyles = StyleSheet.create({
   total: {fontWeight: '700', color: '#172033'},
   heroAmount: {fontSize: 32, fontWeight: '700', color: '#172033', flexShrink: 1},
   heroCurrency: {fontSize: 17, color: '#596579', flexShrink: 1},
-  button: {...roundedButton, minHeight: 52, paddingVertical: 13, paddingHorizontal: 18, alignItems: 'center', justifyContent: 'center'},
-  buttonLabel,
+  button: {minHeight: 52, borderRadius: 24, paddingVertical: 13, paddingHorizontal: 18, alignItems: 'center', justifyContent: 'center'},
+  buttonLabel: {fontSize: 16, fontWeight: '700', letterSpacing: 0, textAlign: 'center', flexShrink: 1},
   touchRow: {minHeight: 48, paddingVertical: 10, minWidth: 0},
   notice: {backgroundColor: '#eaf0fc', padding: 14, borderRadius: 12, gap: 8},
   warning: {backgroundColor: '#fff3df'},
@@ -89,7 +88,8 @@ export const RegistrationPage = ({children, error, refreshing = false, onRefresh
 };
 
 export const ActionButton = ({children, onPress, disabled, busy, secondary = false, accessibilityLabel}) => (
-  <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel || (typeof children === 'string' ? children : undefined)}
+  <Pressable key={accessibilityLabel || typeof children === 'string' ? 'labelled' : 'plain'}
+    accessibilityRole="button" accessibilityLabel={accessibilityLabel || (typeof children === 'string' ? children : undefined)}
     accessibilityState={{disabled: !!disabled || !!busy, busy: !!busy}} disabled={disabled || busy} onPress={onPress}
     style={({pressed}) => [styles.button, {backgroundColor: secondary ? '#EBF6FF' : Colors.primaryColor, opacity: disabled || busy ? 0.5 : pressed ? 0.75 : 1}]}>
     {busy ? <ActivityIndicator color={secondary ? Colors.primaryColor : '#fff'} /> :
@@ -249,9 +249,11 @@ export const StatusBadge = ({status}) => {
   </View>;
 };
 
-export const RegistrationListItem = ({job, onPress, disabled, busy, onDelete, deleteDisabled, deleting}) => {
+// Deleting is not tied to `disabled`: opening a registration can be unavailable
+// or in progress while its saved record can still be removed.
+export const RegistrationListItem = ({job, onPress, disabled, busy, onDelete, deleteDisabled = disabled, deleting}) => {
   const state = registrationState(job.status);
-  const cannotDelete = !!disabled || !!deleteDisabled || !!deleting;
+  const cannotDelete = !!deleteDisabled || !!deleting;
   return <View style={styles.card}>
     <Pressable accessibilityRole="button" accessibilityLabel={`${job.displayName || job.name}. ${state.title}. ${busy ? 'Opening registration' : state.action}`}
       disabled={disabled || deleting} accessibilityState={{disabled: !!disabled || !!deleting, busy: !!busy}}
