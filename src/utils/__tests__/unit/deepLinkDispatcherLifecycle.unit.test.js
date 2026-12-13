@@ -466,4 +466,22 @@ describe('authorization hand-over by replace', () => {
     expect(props.navigation.navigate).not.toHaveBeenCalled();
     expect(props.navigation.route).toBe('AppAuthorizationRequestInfo');
   });
+
+  // A reset that another screen vetoes leaves the route in the stack; when it
+  // is focused again (Back from the result screen) it must exit to Home.
+  it('exits when the route is focused again after a vetoed reset', async () => {
+    const navigation = handOverNavigation();
+    props.navigation = navigation;
+    mockDispatch.mockImplementation(action => {
+      if (action.type === 'RESET_DEEPLINK' && action.expectedRequestId === mockState.deeplink.requestId) {
+        mockState = {...mockState, deeplink: {id: null, data: {}, requestId: mockState.deeplink.requestId}};
+      }
+    });
+    const view = await mount();
+    // The reset's beforeRemove reaches the route's listeners; another screen vetoes the reset.
+    const event = {data: {action: {type: 'RESET'}}, preventDefault: jest.fn()};
+    navigation.addListener.mock.calls.filter(([type]) => type === 'beforeRemove').forEach(([, listener]) => listener(event));
+    await act(async () => view.update(<DeepLink {...props} />));
+    expect(navigation.dispatch).toHaveBeenCalled();
+  });
 });

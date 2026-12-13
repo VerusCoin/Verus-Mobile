@@ -709,13 +709,14 @@ const DeepLinkEnded = ({navigation, removingRef}) => {
 const DeepLink = props => {
   const requestId = useSelector(state => state.deeplink.requestId);
   const hasRequest = useSelector(state => state.deeplink.id != null);
-  // Set when navigation the app starts removes this route (a replace, reset or
-  // navigate below it). No listener prevents those, so the route is leaving and
-  // its ended state must not navigate. A user Back is prevented and handled by
-  // the request, so it leaves this unset.
+  // Set only for the hand-over by replace (AppAuthorizationRequestInfo). Only
+  // this route's own listeners can veto a replace of it, and they never do, so
+  // the route is certain to leave. A reset or navigate may be vetoed by another
+  // screen and leave this route in the stack, so those keep the ended state's
+  // exit to Home when the route is focused again.
   const removingRef = useRef(false);
   useEffect(() => props.navigation.addListener('beforeRemove', event => {
-    if (!USER_BACK_ACTIONS.includes(event.data.action.type)) {
+    if (event.data.action.type === 'REPLACE') {
       removingRef.current = true;
     }
   }), [props.navigation]);
