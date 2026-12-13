@@ -4,10 +4,15 @@ import AcknowledgeSheet from '../../../../../components/AcknowledgeSheet';
 import {formatRegistrationAmount} from '../../../../../utils/identityRegistration/costs';
 import {useOnboardingTheme} from '../../../../../theme/onboarding';
 import {shortenNameForTitle} from '../../../../../utils/identityRegistration/shortenName';
+import {confirmableDeletionKind} from '../../../../../utils/identityRegistration/deletion';
 import {currencyLabel} from './RegistrationComponents';
 
 // One confirmation for every saved registration (PR 266 review R7, A + 2).
-// The state comes from the full saved review, never from a list summary:
+// Every saved registration can be deleted, at any stage. The state comes from
+// the full saved review when it can be read, otherwise from the list summary.
+// A missing or unknown classification gets the warning for the largest loss
+// (confirmableDeletionKind), and a summary, which does not say whether the
+// second payment can still confirm, gets the warning that it can:
 // - unpaid: nothing was paid (a draft, or a first payment that expired).
 // - paid: the first payment is spent; nothing more can leave the wallet.
 // - pending: the first payment is signed or sent but not confirmed yet.
@@ -16,12 +21,13 @@ import {currencyLabel} from './RegistrationComponents';
 const pendingCommitmentStates = ['commitment_signed', 'commitment_broadcast', 'commitment_broadcast_unknown'];
 
 export const registrationDeleteState = review => {
-  switch (review?.deletionKind) {
+  if (!review) return null;
+  switch (confirmableDeletionKind(review.deletionKind)) {
     case 'draft': return 'unpaid';
     case 'commitment':
       if (['commitment_prepared', 'commitment_expired'].includes(review.status)) return 'unpaid';
       return pendingCommitmentStates.includes(review.status) ? 'pending' : 'paid';
-    case 'registration': return review.registrationCanStillConfirm ? 'signed' : 'paid';
+    case 'registration': return review.registrationCanStillConfirm === false ? 'paid' : 'signed';
     case 'completed': return 'linkable';
     default: return null;
   }

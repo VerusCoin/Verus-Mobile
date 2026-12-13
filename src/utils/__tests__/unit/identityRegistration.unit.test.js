@@ -35,6 +35,7 @@ const mockBuildRegistration = jest.fn();
 const mockSign = jest.fn();
 const mockValidate = jest.fn();
 const mockRemoveJob = jest.fn();
+const mockDeleteJob = jest.fn();
 const mockVerifyFunding = jest.fn();
 const mockClient = {
   resolveIdentityRegistration: mockResolve,
@@ -89,6 +90,7 @@ jest.mock('../../api/channels/verusid/requests/registerIdentity', () => ({
 jest.mock('../../../actions/actions/services/dispatchers/verusid/registration', () => ({
   publishRegistrationState: (...args) => mockPublishState(...args),
   removeRegistrationJob: (...args) => mockRemoveJob(...args),
+  deleteRegistrationJob: (...args) => mockDeleteJob(...args),
   getRegistrationJobSummaries: async () => JSON.parse(JSON.stringify(mockJobs)),
   getRegistrationJob: async id => JSON.parse(JSON.stringify(mockJobs[id])),
   saveRegistrationJob: async job => {
@@ -193,6 +195,14 @@ beforeEach(() => {
   });
   mockRemoveJob.mockImplementation(async (id, revision) => {
     expect(mockJobs[id].revision).toBe(revision);
+    delete mockJobs[id];
+    return {jobId: id};
+  });
+  // Storage decides from the saved record and the accepted warning alone.
+  mockDeleteJob.mockImplementation(async (id, confirmedKind) => {
+    const {registrationDeletionCovers, registrationDeletionKind} = jest.requireActual('../../identityRegistration/deletion');
+    if (mockJobs[id] && !registrationDeletionCovers(confirmedKind, registrationDeletionKind(mockJobs[id])))
+      throw Object.assign(new Error('Registration changed.'), {code: 'REGISTRATION_CHANGED'});
     delete mockJobs[id];
     return {jobId: id};
   });
@@ -1353,14 +1363,22 @@ test.each([
   },
 );
 
+const expectNoChainCalls = () => {
+  for (const call of [mockRaw, mockGetInfo, mockGetBlock, mockGetTxOut, mockRequestMany, mockSend, mockSendRegistration])
+    expect(call).not.toHaveBeenCalled();
+  for (const call of [mockSign, mockGetKey, mockLink, mockPublishState, mockClearLifecycle, mockRemoveJob])
+    expect(call).not.toHaveBeenCalled();
+};
+
 test('an unpaid draft can be deleted without chain calls', async () => {
   const context = createRegistrationContext();
   const review = await build();
   expect(review.deletionKind).toBe('draft');
+  jest.clearAllMocks();
   expect(await deleteRegistration(review.jobId, 'draft', context)).toEqual({jobId: review.jobId});
+  expect(mockDeleteJob).toHaveBeenCalledWith(review.jobId, 'draft', context);
   expect(mockJobs).toEqual({});
-  expect(mockRaw).not.toHaveBeenCalled();
-  expect(mockLink).not.toHaveBeenCalled();
+  expectNoChainCalls();
 });
 
 test('a paid commitment requires the matching loss-warning classification before deletion', async () => {
@@ -1368,14 +1386,14 @@ test('a paid commitment requires the matching loss-warning classification before
   const review = await build();
   await approveCommitment(review.jobId, review.approvalToken, context);
   await expect(deleteRegistration(review.jobId, 'draft', context)).rejects.toMatchObject({code: 'REGISTRATION_CHANGED'});
-  expect(mockRemoveJob).not.toHaveBeenCalled();
+  expect(mockJobs[review.jobId]).toBeDefined();
   await deleteRegistration(review.jobId, 'commitment', context);
   expect(mockJobs).toEqual({});
 });
 
-// PR 266 review R7 option 2: a signed reveal is deletable after a warning.
-// A stale confirmation (the kind the user saw) is still refused.
-test('an unsigned registration after a paid commitment is a commitment deletion, and a signed reveal a registration deletion', async () => {
+// A stale confirmation (the kind the user saw) is still refused. The redesign's
+// review fields for the delete warning are checked with it.
+test('a signed registration can be deleted once its own warning is accepted', async () => {
   const context = createRegistrationContext();
   let review = await build();
   await approveCommitment(review.jobId, review.approvalToken, context);
@@ -1384,73 +1402,127 @@ test('an unsigned registration after a paid commitment is a commitment deletion,
   expect(review.deletionKind).toBe('commitment');
   expect(review.registrationCanStillConfirm).toBe(false);
   review = await approveRegistration(review.jobId, review.approvalToken, context);
+  expect(review.status).toBe('registration_broadcast');
   expect(review.deletionKind).toBe('registration');
   expect(review.registrationCanStillConfirm).toBe(true);
   expect(review.registrationExpiryHeight).toBe(mockJobs[review.jobId].registration.prepared.snapshot.expiryHeight);
   expect(review.registrationExpiryHeight).toBeGreaterThan(0);
+  jest.clearAllMocks();
+
   await expect(deleteRegistration(review.jobId, 'commitment', context)).rejects.toMatchObject({code: 'REGISTRATION_CHANGED'});
-  expect(mockRemoveJob).not.toHaveBeenCalled();
-  await deleteRegistration(review.jobId, 'registration', context);
-  expect(mockRemoveJob).toHaveBeenCalledTimes(1);
+  expect(mockJobs[review.jobId]).toBeDefined();
+  expect(await deleteRegistration(review.jobId, 'registration', context)).toEqual({jobId: review.jobId});
   expect(mockJobs).toEqual({});
-});
-
-test('manual deletion of a confirmed unlinked receipt verifies confirmation without changing identities', async () => {
-  const context = createRegistrationContext();
-  const review = await registeredReview(context);
-  expect(review.deletionKind).toBe('completed');
-  await deleteRegistration(review.jobId, 'completed', context);
-  expect(mockJobs).toEqual({});
-  expect(mockLink).not.toHaveBeenCalled();
-  expect(mockPublishState).not.toHaveBeenCalled();
-  expect(mockClearLifecycle).not.toHaveBeenCalled();
-});
-
-test('a reorg prevents deletion of an apparently completed registration', async () => {
-  const context = createRegistrationContext();
-  const review = await registeredReview(context);
-  const saved = JSON.parse(JSON.stringify(mockJobs[review.jobId]));
-  mockTransactions.get(mockRevealTxid).confirmations = 0;
-  await expect(deleteRegistration(review.jobId, 'completed', context)).rejects.toThrow(/still in progress/);
-  expect(mockRemoveJob).not.toHaveBeenCalled();
-  expect(mockJobs[review.jobId]).toEqual(saved);
+  expectNoChainCalls();
 });
 
 test.each([
-  ['missing transaction', () => mockTransactions.delete(mockRevealTxid)],
-  ['different transaction bytes', () => { mockTransactions.get(mockRevealTxid).hex = 'different-signed'; }],
-  ['orphaned block', () => mockGetBlock.mockResolvedValueOnce({result: {
-    hash: mockTipHash, height: 100, confirmations: -1, tx: [mockRevealTxid],
-  }})],
-  ['replaced active block', () => mockGetBlock.mockImplementation(async hash => ({result: {
-    hash: hash === '100' ? 'd'.repeat(64) : mockTipHash,
-    height: 100, confirmations: 1, tx: [mockRevealTxid],
-  }}))],
-  ['missing block inclusion', () => mockGetBlock.mockResolvedValue({result: {
-    hash: mockTipHash, height: 100, confirmations: 1, tx: [mockCommitTxid],
-  }})],
-  ['unavailable server', () => mockRaw.mockRejectedValue(new Error('network unavailable'))],
-  ['changed session', () => mockRaw.mockImplementation(async () => {
-    mockState.authentication.sessionEpoch++;
-    return {result: mockTransactions.get(mockRevealTxid)};
-  })],
-])('completed deletion retains the record after %s', async (_description, change) => {
+  ['registration_expired', 'registration'],
+  ['registration_signed', 'registration'],
+  ['registration_broadcast_unknown', 'registration'],
+  ['commitment_spent', 'registration'],
+  ['commitment_expired', 'commitment'],
+])('a registration that can no longer continue in state %s is still deletable', async (status, kind) => {
   const context = createRegistrationContext();
-  const review = await registeredReview(context);
-  const saved = JSON.parse(JSON.stringify(mockJobs[review.jobId]));
-  change();
+  let review = await build();
+  await approveCommitment(review.jobId, review.approvalToken, context);
+  if (kind === 'registration') {
+    confirm(mockCommitTxid);
+    review = await prepareRegistration({jobId: review.jobId}, context);
+    await approveRegistration(review.jobId, review.approvalToken, context);
+  }
+  Object.assign(mockJobs[review.jobId], {status, lastError: 'The server rejected this transaction.'});
+  // Nothing about the chain or the server can be learned any more.
+  for (const call of [mockRaw, mockGetInfo, mockGetBlock, mockGetTxOut, mockRequestMany])
+    call.mockRejectedValue(new Error('network unavailable'));
+  jest.clearAllMocks();
 
-  await expect(deleteRegistration(review.jobId, 'completed', context)).rejects.toThrow();
-  expect(mockRemoveJob).not.toHaveBeenCalled();
-  expect(mockJobs[review.jobId]).toEqual(saved);
+  expect(await deleteRegistration(review.jobId, kind, context)).toEqual({jobId: review.jobId});
+  expect(mockJobs).toEqual({});
+  expectNoChainCalls();
 });
 
-test('a completed record missing its commitment receipt cannot bypass confirmation checks for deletion', async () => {
+test('deleting a completed registration changes no identity and needs no chain evidence', async () => {
+  const context = createRegistrationContext();
+  const review = await registeredReview(context);
+  expect(review.deletionKind).toBe('completed');
+  jest.clearAllMocks();
+  await deleteRegistration(review.jobId, 'completed', context);
+  expect(mockJobs).toEqual({});
+  expectNoChainCalls();
+});
+
+test.each([
+  ['an unconfirmed transaction', () => { mockTransactions.get(mockRevealTxid).confirmations = 0; }],
+  ['a missing transaction', () => mockTransactions.delete(mockRevealTxid)],
+  ['different transaction bytes', () => { mockTransactions.get(mockRevealTxid).hex = 'different-signed'; }],
+  ['an orphaned block', () => mockGetBlock.mockResolvedValue({result: {
+    hash: mockTipHash, height: 100, confirmations: -1, tx: [mockRevealTxid],
+  }})],
+  ['an unavailable server', () => mockRaw.mockRejectedValue(new Error('network unavailable'))],
+  ['a server that never answers', () => mockRaw.mockReturnValue(new Promise(() => {}))],
+])('a completed record is deleted whatever the server would report: %s', async (_description, change) => {
+  const context = createRegistrationContext();
+  const review = await registeredReview(context);
+  change();
+  jest.clearAllMocks();
+
+  expect(await deleteRegistration(review.jobId, 'completed', context)).toEqual({jobId: review.jobId});
+  expect(mockJobs).toEqual({});
+  expectNoChainCalls();
+});
+
+test('a completed record missing its commitment receipt can still be deleted', async () => {
   const context = createRegistrationContext();
   const review = await registeredReview(context);
   delete mockJobs[review.jobId].commitment.signedHex;
+  await deleteRegistration(review.jobId, 'completed', context);
+  expect(mockJobs).toEqual({});
+});
+
+test('a registration that reverted after a reorg asks for its signed-payment warning before deletion', async () => {
+  const context = createRegistrationContext();
+  const review = await registeredReview(context);
+  mockJobs[review.jobId].status = 'registration_signed';
   await expect(deleteRegistration(review.jobId, 'completed', context)).rejects.toMatchObject({code: 'REGISTRATION_CHANGED'});
-  expect(mockRemoveJob).not.toHaveBeenCalled();
+  expect(mockJobs[review.jobId]).toBeDefined();
+  await deleteRegistration(review.jobId, 'registration', context);
+  expect(mockJobs).toEqual({});
+});
+
+test.each([
+  ['a status check that never finishes', {registrationBackground: true}],
+  ['an action the user started that never finishes', {}],
+])('deletion neither waits for nor is refused by %s', async (_description, options) => {
+  const context = createRegistrationContext();
+  const review = await build();
+  await approveCommitment(review.jobId, review.approvalToken, context);
+  let answer;
+  mockRaw.mockReturnValueOnce(new Promise(resolve => {answer = resolve;}));
+  const checking = reconcileRegistration(review.jobId, {...context, ...options});
+  await new Promise(resolve => setImmediate(resolve));
+  expect(mockRaw).toHaveBeenCalledTimes(1);
+
+  // The job is locked by the pending check, as another action confirms.
+  if (!options.registrationBackground) {
+    await expect(retryBroadcast(review.jobId, context)).rejects.toMatchObject({code: 'REGISTRATION_BUSY'});
+  }
+  expect(await deleteRegistration(review.jobId, 'commitment', context)).toEqual({jobId: review.jobId});
+  expect(mockJobs).toEqual({});
+
+  // When the check does answer, saving its result cannot bring the record back.
+  confirm(mockCommitTxid);
+  answer({result: mockTransactions.get(mockCommitTxid)});
+  await expect(checking).rejects.toThrow();
+  expect(mockJobs).toEqual({});
+});
+
+test('deletion is abandoned when the account changes', async () => {
+  const context = createRegistrationContext();
+  const review = await build();
+  mockState.authentication.sessionEpoch++;
+  await expect(deleteRegistration(review.jobId, 'draft', context)).rejects.toMatchObject({code: 'SESSION_CHANGED'});
+  expect(mockDeleteJob).not.toHaveBeenCalled();
   expect(mockJobs[review.jobId]).toBeDefined();
 });
 

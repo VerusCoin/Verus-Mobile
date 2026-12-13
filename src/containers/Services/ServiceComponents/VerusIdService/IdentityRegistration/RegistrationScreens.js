@@ -12,6 +12,7 @@ import {
 import {updateRegistrationUiState} from '../../../../../actions/actions/services/dispatchers/verusid/registration';
 import {COMMITMENT_SLOW_AFTER_MS, registrationCommitmentWaitMessage} from '../../../../../utils/identityRegistration/progress';
 import {formatRegistrationAmount} from '../../../../../utils/identityRegistration/costs';
+import {confirmableDeletionKind} from '../../../../../utils/identityRegistration/deletion';
 import TextAction from '../../../../../components/TextAction';
 import TransactionResult from '../../../../../components/TransactionResult';
 import LinkVerusIdSheet from '../LinkVerusIdSheet';
@@ -37,6 +38,40 @@ const payerFor = review => ({address: review?.fundingAddress, signingAddress: re
 const payerLabel = review => review?.fundingAddress === review?.signingAddress
   ? `Transparent ${shortRegistrationAddress(review?.fundingAddress)}` : identityLabel(review?.fundingAddress, review?.identityNames);
 
+// Every saved registration can be deleted, at any stage (upstream 8cec31ddc).
+// The list summary is enough to delete one that cannot be loaded or checked,
+// and every save publishes the summary, so its classification is the current
+// one. Deleting has its own action guard and never waits for the screen's
+// other actions; work still running for the job fails at its next save.
+const useRegistrationDeletion = (jobId, review, running) => {
+  const summary = useSelector(state => state.channelStore_verusid.registrationJobs?.[jobId]);
+  const deletion = useRegistrationAction();
+  const deleted = useRef(false);
+  // A summary published after the review on screen was read describes a
+  // later stage: its status counts, and the review's second-payment facts no
+  // longer apply (the warning then assumes the payment can still confirm).
+  const stale = !!review && !!summary?.deletionKind && summary.deletionKind !== review.deletionKind;
+  const saved = review || summary
+    ? {...summary, jobId, ...review, deletionKind: summary?.deletionKind || review?.deletionKind,
+      ...(stale ? {status: summary.status, registrationCanStillConfirm: undefined, registrationExpiryHeight: undefined} : {})}
+    : null;
+  // Leaving waits for this screen's own actions, but not after its
+  // registration was deleted.
+  const busyRef = useMemo(() => ({
+    get current() { return !deleted.current && (running.current || deletion.running.current); },
+  }), [running, deletion.running]);
+  // `close` runs once the record is gone. The kind is the one whose warning
+  // was accepted; the engine refuses it if more is now at stake.
+  const remove = close => {
+    const kind = confirmableDeletionKind(saved?.deletionKind);
+    return deletion.run(requestContext => deleteRegistration(jobId, kind, requestContext), () => {
+      deleted.current = true;
+      close();
+    });
+  };
+  return {saved, remove, busyRef, busy: deletion.busy, error: deletion.error, setError: deletion.setError};
+};
+
 
 // A saved unpaid job opens Check details directly. Its stored intent stays
 // fixed; starting a different name keeps this job until explicitly deleted.
@@ -52,6 +87,7 @@ export function IdentityCommitmentReview({navigation, route}) {
   const funds = useRegistrationBalances(coin, sources, context, review?.approvalToken);
   const prices = useRegistrationPrices(coin, review?.quote);
   const [deleting, setDeleting] = useState(false);
+  const deletion = useRegistrationDeletion(jobId, review, running);
   // Reading the saved review is not an action. The skeleton and the disabled
   // slide show it; the slide shows "Preparing…" only for a real action.
   const [reading, setReading] = useState(false);
@@ -75,9 +111,10 @@ export function IdentityCommitmentReview({navigation, route}) {
   useEffect(() => {
     if (error?.code === 'REVIEW_CHANGED') readReview();
   }, [error]);
-  return <RegistrationPage navigation={navigation} title="Check details" progress={1} busy={busy} busyRef={running} error={error}
-    onBack={close} onRetry={() => {funds.retry(); readReview();}}
-    info={dismiss => <RegistrationInfo create name={review?.displayName}>{review?.deletionKind && <TextAction destructive onPress={() => dismiss(() => setDeleting(true))}>Delete registration</TextAction>}</RegistrationInfo>}
+  return <RegistrationPage navigation={navigation} title="Check details" progress={1} busy={busy || deletion.busy} busyRef={deletion.busyRef}
+    infoDisabled={deletion.busy} error={deletion.error || error}
+    onBack={close} onRetry={() => {deletion.setError(null); funds.retry(); readReview();}}
+    info={dismiss => <RegistrationInfo create name={review?.displayName}>{!!deletion.saved && <TextAction destructive onPress={() => dismiss(() => setDeleting(true))}>Delete registration</TextAction>}</RegistrationInfo>}
     footer={<><ActionButton slide disabled={busy || !ready} busy={busy && !reading} onPress={approve}>Slide to start</ActionButton><ActionButton secondary disabled={busy} onPress={close}>Save for later</ActionButton></>}>
     {!review ? <RegistrationSkeleton /> : <>
       <RegistrationHero {...review} prices={prices} />
@@ -89,8 +126,8 @@ export function IdentityCommitmentReview({navigation, route}) {
       {!ready && <RegistrationText muted>{fundingState.status === 'error' ? 'Payer balances could not be checked.'
         : fundingState.status === 'short' ? `Not enough ${currencyLabel(fundingState.currencyId, review.currencyNames)}. Add funds to this payment address to continue.` : 'Checking funds…'}</RegistrationText>}
       {!ready && <TextAction onPress={funds.retry}>Try again</TextAction>}
-      <RegistrationDeleteSheet review={review} visible={deleting} onClose={() => setDeleting(false)} onDelete={() => run(requestContext => deleteRegistration(jobId, review.deletionKind, requestContext), close)} />
     </>}
+    <RegistrationDeleteSheet review={deletion.saved} visible={deleting} onClose={() => setDeleting(false)} onDelete={() => deletion.remove(close)} />
   </RegistrationPage>;
 }
 
@@ -123,6 +160,7 @@ export function IdentityRegistrationProgress({navigation, route}) {
   if (fundsGate.current == null) fundsGate.current = createHeightReadGate();
   const heightReading = useRef(false);
   const {context, busy, error, run, running, setError} = useRegistrationAction();
+  const deletion = useRegistrationDeletion(jobId, review, running);
   const coins = useSelector(state => state.coins.activeCoinsForUser || []);
   const updateReview = useCallback(value => {
     currentReview.current = value;
@@ -373,9 +411,9 @@ export function IdentityRegistrationProgress({navigation, route}) {
   const oldQuote = review?.initialQuote;
   const changed = !!oldQuote && !!review && !registrationQuotesEqual(oldQuote, review.quote);
   const shortageText = shortage && funding.currencyId ? `${payerLabel(review)} has ${funding.balance} ${currencyLabel(funding.currencyId, review.currencyNames)}. Add ${formatRegistrationAmount(funding.missing)} ${currencyLabel(funding.currencyId, review.currencyNames)} to it to continue.` : null;
-  const deleteAction = review?.deletionKind && <TextAction destructive onPress={() => setDeleting(true)} disabled={busy}>Delete registration</TextAction>;
+  const deleteAction = !!deletion.saved && <TextAction destructive onPress={() => setDeleting(true)} disabled={deletion.busy}>Delete registration</TextAction>;
   const details = review && <RegistrationDetails review={review} />;
-  const errorValue = error || loadError;
+  const errorValue = deletion.error || error || loadError;
   const connectionError = isVerusIdTransportError(errorValue);
   const notice = errorValue && <View style={[styles.row, {alignItems: 'flex-start', gap: 8}]} accessibilityRole="alert">
     <CircleAlert size={16} color={theme.colors.dangerText} /><RegistrationText style={[styles.errorText, {flex: 1}]}>{connectionError ? 'Could not reach the server. Your registration is saved.' : verusIdErrorMessage(errorValue)}</RegistrationText>
@@ -389,15 +427,15 @@ export function IdentityRegistrationProgress({navigation, route}) {
       actions={[{label: 'Link VerusID', onPress: () => setLinkTarget({jobId, name: review.displayName}), disabled: !!linkTarget}, {label: 'Not now', onPress: close, disabled: !!linkTarget}]} />
     <LinkVerusIdSheet target={linkTarget} onClose={() => setLinkTarget(null)} onDone={linkDone} />
   </>;
-  return <RegistrationPage navigation={navigation} busy={busy} busyRef={running} onRefresh={refresh}
+  return <RegistrationPage navigation={navigation} busy={busy || deletion.busy} busyRef={deletion.busyRef} infoDisabled={deletion.busy} onRefresh={refresh}
     info={dismiss => <RegistrationInfo name={review?.displayName} payer={review ? payerLabel(review) : null}>
-      {review?.deletionKind && <TextAction destructive disabled={busy} onPress={() => dismiss(() => setDeleting(true))}>Delete registration</TextAction>}
+      {!!deletion.saved && <TextAction destructive disabled={deletion.busy} onPress={() => dismiss(() => setDeleting(true))}>Delete registration</TextAction>}
     </RegistrationInfo>}
     footer={<>
       {notice}
       {delivery && <RegistrationText muted>Retry sends the saved transaction. It does not create another payment.</RegistrationText>}
       {state.kind === 'waiting' && !errorValue && <RegistrationText muted>You can leave. Home shows when it is ready.</RegistrationText>}
-      {errorValue ? <ActionButton disabled={busy || locked} onPress={() => {setError(null); refresh();}}>Try again</ActionButton>
+      {errorValue ? <ActionButton disabled={busy || locked} onPress={() => {deletion.setError(null); setError(null); refresh();}}>Try again</ActionButton>
         : taken ? <ActionButton disabled={busy} onPress={() => navigation.replace('IdentityRegistrationCreate', {coinId: review.chainTicker,
           namespace: {id: review.identity.parent, parentName: review.parentName, suffix: review.identity.parent === review.systemId ? '@' : `.${review.parentName?.replace(/@$/, '')}@`}})}>Choose another name</ActionButton>
           : delivery ? <ActionButton disabled={busy || locked} busy={busy} onPress={() => runForeground(requestContext => retryBroadcast(jobId, requestContext))}>Retry sending</ActionButton>
@@ -415,8 +453,8 @@ export function IdentityRegistrationProgress({navigation, route}) {
         oldPrice={changed ? registrationAmounts(oldQuote, review.currencyNames, true) : null} shortage={shortageText} />
       {details}
       {status === 'commitment_spent' && <RegistrationText muted>{state.detail}</RegistrationText>}
-      <RegistrationDeleteSheet review={review} visible={deleting} onClose={() => setDeleting(false)}
-        onDelete={() => runForeground(requestContext => deleteRegistration(jobId, review.deletionKind, requestContext), close)} />
     </>}
+    <RegistrationDeleteSheet review={deletion.saved} visible={deleting} onClose={() => setDeleting(false)}
+      onDelete={() => deletion.remove(close)} />
   </RegistrationPage>;
 }
