@@ -117,8 +117,13 @@ describe('profile creation submissions', () => {
 
   it.each([false, true])('honors useSeedAsZ=%s', async useSeedAsZ => {
     const seed = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
-    const submit = renderProfile();
-    await act(async () => submit(seed, false, useSeedAsZ));
+    // The redesigned CreateProfile asks on the shielded address step, after
+    // the phrase steps; its answer is the useSeedAsZ argument (CreateProfile.js).
+    mount();
+    await enterNameAndPassword();
+    act(() => { find('SeedIntro').props.onNext(seed); });
+    act(() => { find('SeedWords').props.onComplete(); });
+    await act(async () => find('ShieldedAddressSetup').props.onComplete(useSeedAsZ));
 
     expect(mockCreateProfileFromSeed).toHaveBeenCalledWith(
       expect.objectContaining({seed, includeDlightSeed: useSeedAsZ}),

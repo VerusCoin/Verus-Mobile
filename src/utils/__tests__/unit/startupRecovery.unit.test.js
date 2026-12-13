@@ -228,10 +228,14 @@ describe('startup recovery', () => {
     await flush()
     expect(updateDeeplinkUrl).not.toHaveBeenCalled()
 
+    // The redesign shows the failure on the startup screen (StartupCover reads
+    // state.startupError) instead of an alert. The component is not mounted here.
+    component.setState = jest.fn()
     pendingHeaders.reject(startupError)
     await flush()
 
-    expect(Alert.alert).toHaveBeenCalledWith('Error', startupError.message)
+    expect(component.setState).toHaveBeenCalledWith({ startupError: startupError.message })
+    expect(Alert.alert).not.toHaveBeenCalled()
     expect(component.setLoading).toHaveBeenCalledWith(false)
     expect(updateDeeplinkUrl).not.toHaveBeenCalled()
   })
