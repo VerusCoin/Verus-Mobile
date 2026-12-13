@@ -228,10 +228,31 @@ describe('startup recovery', () => {
     await flush()
     expect(updateDeeplinkUrl).not.toHaveBeenCalled()
 
+    // The redesign shows the failure on the startup screen (StartupCover reads
+    // state.startupError) instead of an alert. The component is not mounted here.
+    component.setState = jest.fn(update => Object.assign(component.state, update))
     pendingHeaders.reject(startupError)
     await flush()
 
-    expect(Alert.alert).toHaveBeenCalledWith('Error', startupError.message)
+    expect(component.setState).toHaveBeenCalledWith({ startupError: startupError.message })
+    // What render() hands the screen: the cover modal is visible and carries
+    // the stored error (StartupCover shows its fixed "couldn't finish opening" text).
+    const StartupCover = require('../../../components/StartupCover')
+    const found = []
+    const visible = []
+    const walk = node => {
+      if (Array.isArray(node)) return node.forEach(walk)
+      if (!node || typeof node !== 'object' || !node.props) return
+      if ('visible' in node.props) visible.push(node.props.visible)
+      if (node.type === StartupCover || node.type === StartupCover.default) found.push(node)
+      walk(node.props.children)
+    }
+    component.props = {...component.props, sendModal: {}, loadingModal: {}, accountsLength: 0, signedIn: false}
+    walk(component.render())
+    expect(visible).toContain(true)
+    expect(found).toHaveLength(1)
+    expect(found[0].props.startupError).toBe(startupError.message)
+    expect(Alert.alert).not.toHaveBeenCalled()
     expect(component.setLoading).toHaveBeenCalledWith(false)
     expect(updateDeeplinkUrl).not.toHaveBeenCalled()
   })

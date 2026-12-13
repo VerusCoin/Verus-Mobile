@@ -293,17 +293,18 @@ test.each(['timeout', 'missing', 'wrong txid', 'malformed txid', 'rpc error', 's
 test.each(['18: txn-mempool-conflict', '18: bad-txns-inputs-spent', '-25: Missing inputs'])(
   'a node refusal "%s" says nothing was sent without retransmitting it', async nodeError => {
     // Funding uses confirmed outputs only. Before the next block the node
-    // refuses inputs that an unconfirmed transaction already spends.
+    // refuses inputs that an unconfirmed transaction already spends. The
+    // engine (upstream e0a8591a) reports unknown delivery with the txid and
+    // marks the node's own refusal; it never claims that nothing was sent.
     mockSend.mockResolvedValueOnce({error: {code: -26, message: nodeError}});
-    const notSent = {
-      code: 'INPUTS_SPENT',
-      message: 'Your previous transaction is not confirmed yet. Nothing was sent. Wait for the next block. Then close this request and open it again.',
-    };
 
     const error = await submit().catch(value => value);
-    expect(error).toMatchObject(notSent);
-    expect(error.submitted).toBeUndefined();
-    await expect(submit()).rejects.toMatchObject(notSent);
+    const txid = Transaction.fromHex(mockSend.mock.calls[0][0], networks.verus).getId();
+    expect(error).toMatchObject({code: 'BROADCAST_UNKNOWN', txid, nodeRejected: true, rejection: nodeError});
+
+    // The used review is never sent again; a repeat reports unknown delivery.
+    const repeat = await submit().catch(value => value);
+    expect(repeat).toMatchObject({code: 'BROADCAST_UNKNOWN', txid});
     expect(mockSend).toHaveBeenCalledTimes(1);
   },
 );

@@ -256,6 +256,21 @@ it('keeps the approved inputs and session-bound keys but cannot resend after unc
   renderer.unmount();
 });
 
+it('shows delivery not confirmed with the txid when the node refuses the update', async () => {
+  const {renderer} = setup();
+  await selectSource(renderer);
+  const txid = 'ab'.repeat(32);
+  mockSubmitReviewedIdentityUpdate.mockRejectedValueOnce(Object.assign(new Error('Delivery unconfirmed'), {
+    code: 'BROADCAST_UNKNOWN', txid, submitted: true,
+    nodeRejected: true, rejection: '18: bad-txns-inputs-spent',
+  }));
+  await act(async () => slide(renderer).props.onPress());
+  expect(renderedText(renderer)).toContain('Delivery not confirmed');
+  expect(renderedText(renderer)).not.toContain('Nothing was sent');
+  expect(renderer.root.findAllByType(CopyAction).some(node => node.props.value === txid)).toBe(true);
+  renderer.unmount();
+});
+
 it('does not expose another payment after a response callback fails following successful broadcast', async () => {
   const next = jest.fn(async () => {throw new Error('Response failed');});
   const {renderer} = setup({}, {next});
@@ -461,7 +476,8 @@ it('checks the response user’s grant before signing a namespaced update and ag
   assertAppEncryptionAuthorization
     .mockResolvedValueOnce({delegated: true})
     .mockRejectedValueOnce(new Error('The approved app changed before sending.'));
-  await act(async () => renderer.root.findByType('GradientButton').props.onPress());
+  // The redesigned confirmation sends with SlideToConfirm (was GradientButton).
+  await act(async () => slide(renderer).props.onPress());
   expect(request.getDetails.mock.calls).toEqual([[1], [1]]);
   expect(assertAppEncryptionAuthorization).toHaveBeenNthCalledWith(1, request, user,
     expect.objectContaining({requireDelegatorGrant: true}));

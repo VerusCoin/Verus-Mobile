@@ -78,6 +78,10 @@ jest.mock('../../deeplink/requestAccounts', () => ({assertRequestNetworkMatchesA
 const React = require('react');
 const {act, create} = require('react-test-renderer');
 const DeepLink = require('../../../containers/DeepLink/DeepLink').default;
+const GenericRequestLoading = require('../../../containers/DeepLink/GenericRequestLoading').default;
+// Since 39dabf36 a rejected request stays on the opening screen as an error
+// state (title, one recovery sentence, Close) instead of an alert.
+const requestError = view => view.root.findByType(GenericRequestLoading).props.error;
 const hex = value => Buffer.from(value).toString('hex');
 const deferred = () => {
   let resolve, reject;
@@ -147,11 +151,19 @@ it('resumes an existing submitted job without applying a fresh approval expiry c
 it('tells a user without a profile to create one and reopen the link', async () => {
   mockState.authentication = {signedIn: false, accounts: [], activeAccount: null};
   mockState.deeplink.data = hex('authorization');
-  await mount();
+  const view = await mount();
   expect(mockCreateAuthorization).not.toHaveBeenCalled();
   expect(mockRenderGeneric).not.toHaveBeenCalled();
-  expect(mockAlert).toHaveBeenCalledWith('Cannot continue', expect.stringContaining('Create a mainnet profile first'));
-  expect(mockDispatch).toHaveBeenCalledWith({type: 'RESET_DEEPLINK'});
+  expect(mockUnlock).not.toHaveBeenCalled();
+  expect(mockAlert).not.toHaveBeenCalled();
+  expect(requestError(view)).toEqual({
+    canRetry: false,
+    title: 'No mainnet wallet',
+    message: 'This request needs a mainnet wallet. Add one, then open the request again.',
+  });
+  // Close ends the request and resets the link.
+  act(() => view.root.findByType(GenericRequestLoading).props.onCancel());
+  expect(mockDispatch).toHaveBeenCalledWith({type: 'RESET_DEEPLINK', expectedRequestId: 1});
 });
 
 it('routes a completed delegated rescan directly to delivery with the exact prepared bytes', async () => {
@@ -181,19 +193,26 @@ it('keeps fresh delegated requests on the normal validation and review path', as
 });
 
 it('rejects an unapproved delegated request after profile selection before showing its review', async () => {
-  jest.useFakeTimers();
   mockState.authentication.signedIn = false;
+  mockState.authentication.accounts = [{accountHash: 'mainnet-profile', testnetOverrides: {}}];
   mockState.deeplink.data = hex('delegated');
   const reason = 'No linked identity has a current app approval for this delegate.';
   mockValidate.mockImplementation(async (request, context) => {
     context.assertActive();
     throw new Error(reason);
   });
-  const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+  // Since c112fe19 a signed-out delegated request asks to unlock a wallet on
+  // its network (the wallet unlock sheet) instead of the authenticate modal.
+  const unlock = deferred();
+  mockUnlock.mockReturnValueOnce(unlock.promise);
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
   try {
     const view = await mount();
-    act(() => jest.advanceTimersByTime(1000));
-    expect(mockOpenAuth).toHaveBeenCalledTimes(1);
+    expect(mockUnlock).toHaveBeenCalledTimes(1);
+    expect(mockUnlock).toHaveBeenCalledWith(expect.objectContaining({
+      reason: 'delegated-signer-verification', accountHashes: ['mainnet-profile'],
+    }));
+    expect(mockOpenAuth).not.toHaveBeenCalled();
     expect(mockValidate).not.toHaveBeenCalled();
 
     mockState = {
@@ -201,20 +220,33 @@ it('rejects an unapproved delegated request after profile selection before showi
       authentication: {...mockState.authentication, signedIn: true},
     };
     await act(async () => view.update(<DeepLink {...props} />));
+    await act(async () => unlock.resolve());
 
     expect(mockValidate).toHaveBeenCalledWith(
       expect.objectContaining({marker: 'delegated'}),
       {assertActive: expect.any(Function)},
     );
-    expect(mockAlert).toHaveBeenCalledWith('Error', reason);
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({message: reason}));
+    expect(mockAlert).not.toHaveBeenCalled();
+    // The screen shows the generic text with a retry; the specific reason
+    // (reason) reaches only the console. The full error is asserted so a
+    // missing or different message fails here.
+    expect(requestError(view)).toEqual({
+      canRetry: true,
+      title: 'Cannot open request',
+      message: 'Try again. If it still fails, ask the requester for a new request.',
+    });
     expect(mockRenderGeneric).not.toHaveBeenCalled();
     expect(mockCreateAuthorization).not.toHaveBeenCalled();
     expect(props.navigation.navigate).not.toHaveBeenCalled();
+
+    // Close leaves the request for the wallet that is now open.
+    act(() => view.root.findByType(GenericRequestLoading).props.onCancel());
     expect(props.navigation.dispatch).toHaveBeenCalledWith({
       type: 'RESET', index: 0, routes: [{name: 'SignedInStack'}],
     });
   } finally {
-    error.mockRestore();
+    warn.mockRestore();
   }
 });
 
@@ -236,11 +268,15 @@ it('rechecks the experimental gate before reopening a saved response', async () 
   mockState.deeplink.data = hex('delegated');
   mockFindPreparedResponse.mockReturnValueOnce(lookup.promise);
   await mount();
-  mockExperimentalGate.mockImplementation(() => { throw new Error('Experimental requests disabled.'); });
+  // The real gate throws this rejection code (experimentalDeeplinks.js).
+  const gateError = Object.assign(new Error('Experimental requests disabled.'), {code: 'EXPERIMENTAL_REQUEST_DISABLED'});
+  mockExperimentalGate.mockImplementation(() => { throw gateError; });
+  const view = [...views][0];
   await act(async () => lookup.resolve({response: {toBuffer: () => Buffer.from('saved-response')}}));
   expect(props.navigation.navigate).not.toHaveBeenCalled();
   expect(mockRenderGeneric).not.toHaveBeenCalled();
-  expect(mockAlert).toHaveBeenCalledWith('Error', 'Experimental requests disabled.');
+  expect(mockAlert).not.toHaveBeenCalled();
+  expect(requestError(view)).toMatchObject({canRetry: false, title: 'Experimental request'});
 });
 
 it.each(['resolve', 'reject'])('ignores an old generic validation %s after a replacement is displayed', async outcome => {

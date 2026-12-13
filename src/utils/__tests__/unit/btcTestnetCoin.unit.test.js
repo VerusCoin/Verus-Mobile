@@ -1,7 +1,9 @@
 import BigNumber from 'bignumber.js';
 import axios from 'axios';
 import {ECPair, ECSignature, networks, Transaction} from 'bitgo-utxo-lib';
-import {txPreflight} from '../../api/channels/electrum/requests/pushTx';
+import {sendRawTx, txPreflight} from '../../api/channels/electrum/requests/pushTx';
+import {postElectrum} from '../../api/channels/electrum/callCreators';
+import {getParsedTransactionId} from '../../api/channels/electrum/transactionId';
 import {getUnspentFormatted} from '../../api/channels/electrum/requests/getUnspent';
 import {requestPrivKey} from '../../auth/authBox';
 import {CoinDirectory} from '../../CoinData/CoinDirectory';
@@ -25,6 +27,10 @@ jest.mock('../../api/channels/electrum/requests/getUnspent', () => ({
   verifyUtxos: jest.fn(async (coin, utxoList) => ({
     utxoList, rejected: [], unshieldedFunds: require('bignumber.js').BigNumber(0),
   })),
+}));
+jest.mock('../../api/channels/electrum/callCreators', () => ({
+  ...jest.requireActual('../../api/channels/electrum/callCreators'),
+  postElectrum: jest.fn(),
 }));
 jest.mock('../../auth/authBox', () => ({requestPrivKey: jest.fn()}));
 jest.mock('../../../../env/index', () => ({
@@ -128,6 +134,7 @@ describe('Bitcoin Testnet4 coin', () => {
   it('signs a testnet4 send through the production preflight', async () => {
     const coin = CoinDirectory.findCoinObj('TESTNET');
     const keys = await deriveKeyPair(PRIVATE_KEY_ONE_WIF, coin, ELECTRUM);
+    requestPrivKey.mockReset();
     requestPrivKey.mockResolvedValue(keys.privKey);
     getUnspentFormatted.mockResolvedValue({
       utxoList: [{
@@ -137,17 +144,30 @@ describe('Bitcoin Testnet4 coin', () => {
       }],
       unshieldedFunds: BigNumber(0),
     });
+    postElectrum.mockReset();
+    postElectrum.mockImplementation((_, __, {rawtx}) => Promise.resolve({
+      result: getParsedTransactionId(Transaction.fromHex(rawtx, networks.testnet)),
+    }));
     const user = {id: 'profile', keys: {TESTNET: {electrum: keys}}};
+    const settings = {defaultFee: {feePerByte: 2}, network: networks[coin.id.toLowerCase()]};
 
-    // The same network lookup as the Send wizard Confirm screen.
-    const response = await txPreflight(coin, user, RECIPIENT, BigNumber('0.0005'), {
-      defaultFee: {feePerByte: 2}, network: networks[coin.id.toLowerCase()],
-    }, true);
+    // The same network lookup as the Send wizard Confirm screen. Since upstream
+    // d1c458d7 the preflight only plans; signing needs the reviewed address,
+    // value and fee, which sendRawTx passes back on submission.
+    const review = await txPreflight(coin, user, RECIPIENT, BigNumber('0.0005'), settings, ELECTRUM);
 
     // coinselect size: 10 + 147 per P2PKH input + 34 per output = 225 bytes.
-    expect(response.err).toBe(false);
-    expect(response.result.fee).toBe('0.0000045');
-    const tx = Transaction.fromHex(response.result.params.rawtx, networks.testnet);
+    expect(review.err).toBe(false);
+    expect(review.result).toMatchObject({
+      fee: '0.0000045', value: '0.0005', toAddress: RECIPIENT, fromAddress: TESTNET_ADDRESS,
+    });
+    expect(review.result.params.rawtx).toBeUndefined();
+    expect(requestPrivKey).not.toHaveBeenCalled();
+
+    await sendRawTx(coin, user, RECIPIENT, BigNumber(review.result.value), {...settings, ...review.result});
+
+    expect(postElectrum).toHaveBeenCalledTimes(1);
+    const tx = Transaction.fromHex(postElectrum.mock.lastCall[2].rawtx, networks.testnet);
     expect(tx.outs.map(output => [output.script.toString('hex'), output.value])).toEqual([
       [P2PKH('243f1394f44554f4ce3fd68649c19adc483ce924'), 50000],
       [P2PKH(OWN_HASH160), 49550],

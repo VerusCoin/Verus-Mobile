@@ -328,7 +328,8 @@ describe('registration SDK transport integration', () => {
       ['getidentitycontent', contentRequest.getParams()],
       ['getidentity', identityRequest.getParams()],
       ['getinfo', []],
-      ['getblock', blockRequest.getParams()],
+      // Plain verusd needs a boolean verbosity, so getBlockRequest.js sends true for 1.
+      ['getblock', ['123', true]],
     ]);
     expect(bodies()[1].map(item => item.method)).toEqual(['getidentity', 'getinfo', 'getblock']);
 
