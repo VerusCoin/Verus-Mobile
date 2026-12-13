@@ -228,7 +228,14 @@ it('rejects an unapproved delegated request after profile selection before showi
     );
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({message: reason}));
     expect(mockAlert).not.toHaveBeenCalled();
-    expect(requestError(view)).toMatchObject({title: 'Cannot open request'});
+    // The screen shows the generic text with a retry; the specific reason
+    // (reason) reaches only the console. The full error is asserted so a
+    // missing or different message fails here.
+    expect(requestError(view)).toEqual({
+      canRetry: true,
+      title: 'Cannot open request',
+      message: 'Try again. If it still fails, ask the requester for a new request.',
+    });
     expect(mockRenderGeneric).not.toHaveBeenCalled();
     expect(mockCreateAuthorization).not.toHaveBeenCalled();
     expect(props.navigation.navigate).not.toHaveBeenCalled();

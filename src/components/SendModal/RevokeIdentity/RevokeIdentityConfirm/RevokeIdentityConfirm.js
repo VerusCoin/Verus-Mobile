@@ -9,7 +9,6 @@ import {
   SEND_MODAL_SYSTEM_ID,
 } from '../../../../utils/constants/sendModal';
 import {RevokeIdentityConfirmRender} from './RevokeIdentityConfirm.render';
-import {isIdentityUpdateSpentInputsRefusal} from '../../../../containers/DeepLink/IdentityUpdateRequestInfo/utils/identityUpdateSpentInputs';
 import {assertIdentityUpdateContext, submitReviewedIdentityUpdate} from '../../../../utils/identityUpdate/verifiedSubmission';
 import store from '../../../../store';
 import {decryptkey} from '../../../../utils/seedCrypt';
@@ -90,7 +89,7 @@ const RevokeIdentityConfirm = props => {
     } catch (e) {
       if (e.code === 'SESSION_CHANGED') return;
       try { assertIdentityUpdateContext(updateContext); } catch (_) { return; }
-      if (e.code === 'BROADCAST_UNKNOWN' && !isIdentityUpdateSpentInputsRefusal(e)) {
+      if (e.code === 'BROADCAST_UNKNOWN') {
         completed.current = true;
         props.navigation.navigate(SEND_MODAL_FORM_STEP_RESULT, {
           targetId, txid: e.txid, deliveryUnknown: true,
