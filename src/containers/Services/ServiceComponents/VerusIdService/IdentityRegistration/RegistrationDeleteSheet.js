@@ -93,6 +93,7 @@ export const RegistrationDeleteSheet = ({review, visible, onClose, onDelete}) =>
   }
   return <AcknowledgeSheet visible={visible} title={`Delete ${shortenNameForTitle(review?.displayName)}?`} message={message}
     destructive={state !== 'linkable'} confirmLabel={state === 'signed' ? 'Delete anyway' : 'Delete'} dismissLabel="Keep registration"
+    maxHeight={state === 'signed' ? '82%' : undefined}
     onClose={onClose} onAcknowledged={onDelete}>{children}</AcknowledgeSheet>;
 };
 

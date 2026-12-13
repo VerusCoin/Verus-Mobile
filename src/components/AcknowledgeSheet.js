@@ -24,6 +24,7 @@ const AcknowledgeSheet = ({
   onClose,
   onAcknowledged,
   testID,
+  maxHeight = '64%',
 }) => {
   const theme = useOnboardingTheme();
   const sheetStyles = useMemo(() => createSignedOutSheetStyles(theme), [theme]);
@@ -49,7 +50,7 @@ const AcknowledgeSheet = ({
       visible={visible}
       onClose={onClose}
       onClosed={handleClosed}
-      maxHeight="64%">
+      maxHeight={maxHeight}>
       <View style={[styles.sheet, children && styles.scrollableSheet]}>
         <Text accessibilityRole="header" style={styles.title}>
           {title}
