@@ -167,6 +167,10 @@ const DeepLinkSession = (props) => {
   }, []))
 
   useEffect(() => props.navigation.addListener('beforeRemove', event => {
+    // A replace (the hand-over to AppAuthorizationRequestInfo) removes this
+    // route for certain. Mark it before the request ends: the store reset
+    // renders the ended state at once, and its focus effect must not exit.
+    if (event.data.action.type === 'REPLACE') props.handOverRef.current = true
     if (exitedRef.current) return
     // Navigation the app starts (a reset, wallet setup from a claim, a return
     // to a service) ends the request. Only a user Back runs the request's Back.
@@ -176,7 +180,7 @@ const DeepLinkSession = (props) => {
     }
     event.preventDefault()
     backRef.current()
-  }), [finishRequest, props.navigation])
+  }), [finishRequest, props.handOverRef, props.navigation])
 
   useEffect(() => () => finishRequest(), [finishRequest])
 
@@ -686,10 +690,10 @@ const styles = StyleSheet.create({
 // The route without a request: the card that slides out after a request ends,
 // or a route that stayed after its request ended. It processes nothing, so it
 // never shows "Unsupported request". A route that stays focused leaves; a route
-// the app is removing (`removingRef`) does not, because the stack may still
-// list it as focused while the action that removes it, such as the hand-over to
-// AppAuthorizationRequestInfo by replace, opens the next screen.
-const DeepLinkEnded = ({navigation, removingRef}) => {
+// handed over by replace (`handOverRef`, set by the session's beforeRemove
+// listener) does not, because the stack still lists it as focused while the
+// replace opens AppAuthorizationRequestInfo.
+const DeepLinkEnded = ({navigation, handOverRef}) => {
   const signedIn = useSelector(state => state.authentication.signedIn);
   const hasAccounts = useSelector(
     state => state.authentication.accounts.length > 0,
@@ -698,9 +702,9 @@ const DeepLinkEnded = ({navigation, removingRef}) => {
 
   useFocusEffect(
     useCallback(() => {
-      if (removingRef.current) return;
+      if (handOverRef.current) return;
       exitRequest(navigation, signedIn, hasAccounts);
-    }, [hasAccounts, navigation, removingRef, signedIn]),
+    }, [handOverRef, hasAccounts, navigation, signedIn]),
   );
 
   return <View style={[styles.root, {backgroundColor: theme.colors.background}]} />;
@@ -709,20 +713,15 @@ const DeepLinkEnded = ({navigation, removingRef}) => {
 const DeepLink = props => {
   const requestId = useSelector(state => state.deeplink.requestId);
   const hasRequest = useSelector(state => state.deeplink.id != null);
-  // Set only for the hand-over by replace (AppAuthorizationRequestInfo). Only
-  // this route's own listeners can veto a replace of it, and they never do, so
-  // the route is certain to leave. A reset or navigate may be vetoed by another
-  // screen and leave this route in the stack, so those keep the ended state's
-  // exit to Home when the route is focused again.
-  const removingRef = useRef(false);
-  useEffect(() => props.navigation.addListener('beforeRemove', event => {
-    if (event.data.action.type === 'REPLACE') {
-      removingRef.current = true;
-    }
-  }), [props.navigation]);
+  // Set only for a replace of this route. Only this route's own listeners can
+  // veto a replace, and they never do, so the route is certain to leave. A
+  // reset or navigate may be vetoed by another screen and leave this route in
+  // the stack, so those keep the ended state's exit to Home when the route is
+  // focused again.
+  const handOverRef = useRef(false);
   if (!hasRequest) {
-    return <DeepLinkEnded navigation={props.navigation} removingRef={removingRef} />;
+    return <DeepLinkEnded navigation={props.navigation} handOverRef={handOverRef} />;
   }
-  return <DeepLinkSession key={requestId} {...props} />;
+  return <DeepLinkSession key={requestId} {...props} handOverRef={handOverRef} />;
 };
 export default DeepLink;

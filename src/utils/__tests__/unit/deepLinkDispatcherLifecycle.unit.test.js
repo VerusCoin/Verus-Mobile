@@ -451,17 +451,22 @@ describe('authorization hand-over by replace', () => {
   ])('stays on the Connect screen for %s', async (label, arrange, jobId) => {
     arrange();
     props.navigation = handOverNavigation();
+    // Order seen on iOS: the replace reaches the session's beforeRemove
+    // listener first (child effects register first). Its store reset
+    // re-renders the route at once, so the ended state renders and its focus
+    // effect runs before the dispatch returns and before any later listener.
+    let view;
     mockDispatch.mockImplementation(action => {
       if (action.type === 'RESET_DEEPLINK' && action.expectedRequestId === mockState.deeplink.requestId) {
         mockState = {...mockState, deeplink: {id: null, data: {}, requestId: mockState.deeplink.requestId}};
+        act(() => view.update(<DeepLink {...props} />));
       }
     });
     mockState.deeplink.data = hex('authorization');
-    const view = await mount();
+    await act(async () => { view = create(<DeepLink {...props} />); });
+    views.add(view);
     expect(props.navigation.replace).toHaveBeenCalledWith('AppAuthorizationRequestInfo', {jobId});
-    // The hand-over ended this route's request; the route now renders its ended state.
     expect(dispatchedActions()).toEqual([{type: 'RESET_DEEPLINK', expectedRequestId: 1}]);
-    await act(async () => view.update(<DeepLink {...props} />));
     expect(props.navigation.dispatch).not.toHaveBeenCalled();
     expect(props.navigation.navigate).not.toHaveBeenCalled();
     expect(props.navigation.route).toBe('AppAuthorizationRequestInfo');
