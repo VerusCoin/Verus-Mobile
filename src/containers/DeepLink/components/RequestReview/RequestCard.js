@@ -85,7 +85,8 @@ const RequestCard = ({
   const RequesterRow = canOpenDetails ? TouchableOpacity : View;
 
   // A name this long cannot share the sentence: one unbroken word wider than
-  // the line is cut inside the word. It gets its own line with a middle ellipsis.
+  // the line is cut inside the word. It gets its own line, shrinks to fit
+  // (down to 70%), and only then gets a middle ellipsis.
   const longActionName =
     !!actionName && String(actionName).length > ACTION_NAME_INLINE_MAX;
   const inlineAction = [action, actionName, actionSuffix]
@@ -136,6 +137,8 @@ const RequestCard = ({
               <>
                 <Text style={styles.compactAction}>{action}</Text>
                 <Text
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.7}
                   numberOfLines={1}
                   ellipsizeMode="middle"
                   style={[styles.compactAction, styles.actionNameLine]}>
@@ -159,6 +162,8 @@ const RequestCard = ({
                 <>
                   <Text style={styles.actionText}>{action}</Text>
                   <Text
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.7}
                     numberOfLines={1}
                     ellipsizeMode="middle"
                     style={styles.actionText}>
