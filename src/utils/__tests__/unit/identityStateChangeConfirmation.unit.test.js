@@ -256,6 +256,31 @@ it('keeps the approved inputs and session-bound keys but cannot resend after unc
   renderer.unmount();
 });
 
+it('says nothing was sent when the node refuses a spent input', async () => {
+  const cancel = jest.fn();
+  const {renderer} = setup({}, {cancel});
+  await selectSource(renderer);
+  // submitReviewedIdentityUpdate (upstream e0a8591a) marks the node's own
+  // refusal with nodeRejected and the node's text.
+  mockSubmitReviewedIdentityUpdate.mockRejectedValueOnce(Object.assign(new Error('Delivery unconfirmed'), {
+    code: 'BROADCAST_UNKNOWN', txid: 'ab'.repeat(32), submitted: true,
+    nodeRejected: true, rejection: '18: bad-txns-inputs-spent',
+  }));
+  await act(async () => slide(renderer).props.onPress());
+  expect(renderedText(renderer)).toContain('Update not broadcast');
+  expect(renderedText(renderer)).toContain(
+    'Your previous transaction is not confirmed yet. Nothing was sent. Wait for the next block. Then close this request and open it again.',
+  );
+  expect(renderedText(renderer)).not.toContain('Delivery not confirmed');
+  // The refused bytes have no txid on the network; the used review is not sent again.
+  expect(renderer.root.findAllByType(CopyAction)).toHaveLength(0);
+  expect(appButton(renderer, 'Try again')).toBeUndefined();
+  await act(async () => appButton(renderer, 'Close').props.onPress());
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(mockSubmitReviewedIdentityUpdate).toHaveBeenCalledTimes(1);
+  renderer.unmount();
+});
+
 it('does not expose another payment after a response callback fails following successful broadcast', async () => {
   const next = jest.fn(async () => {throw new Error('Response failed');});
   const {renderer} = setup({}, {next});
@@ -461,7 +486,8 @@ it('checks the response user’s grant before signing a namespaced update and ag
   assertAppEncryptionAuthorization
     .mockResolvedValueOnce({delegated: true})
     .mockRejectedValueOnce(new Error('The approved app changed before sending.'));
-  await act(async () => renderer.root.findByType('GradientButton').props.onPress());
+  // The redesigned confirmation sends with SlideToConfirm (was GradientButton).
+  await act(async () => slide(renderer).props.onPress());
   expect(request.getDetails.mock.calls).toEqual([[1], [1]]);
   expect(assertAppEncryptionAuthorization).toHaveBeenNthCalledWith(1, request, user,
     expect.objectContaining({requireDelegatorGrant: true}));
