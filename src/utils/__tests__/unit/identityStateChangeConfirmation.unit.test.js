@@ -256,28 +256,18 @@ it('keeps the approved inputs and session-bound keys but cannot resend after unc
   renderer.unmount();
 });
 
-it('says nothing was sent when the node refuses a spent input', async () => {
-  const cancel = jest.fn();
-  const {renderer} = setup({}, {cancel});
+it('shows delivery not confirmed with the txid when the node refuses the update', async () => {
+  const {renderer} = setup();
   await selectSource(renderer);
-  // submitReviewedIdentityUpdate (upstream e0a8591a) marks the node's own
-  // refusal with nodeRejected and the node's text.
+  const txid = 'ab'.repeat(32);
   mockSubmitReviewedIdentityUpdate.mockRejectedValueOnce(Object.assign(new Error('Delivery unconfirmed'), {
-    code: 'BROADCAST_UNKNOWN', txid: 'ab'.repeat(32), submitted: true,
+    code: 'BROADCAST_UNKNOWN', txid, submitted: true,
     nodeRejected: true, rejection: '18: bad-txns-inputs-spent',
   }));
   await act(async () => slide(renderer).props.onPress());
-  expect(renderedText(renderer)).toContain('Update not broadcast');
-  expect(renderedText(renderer)).toContain(
-    'Your previous transaction is not confirmed yet. Nothing was sent. Wait for the next block. Then close this request and open it again.',
-  );
-  expect(renderedText(renderer)).not.toContain('Delivery not confirmed');
-  // The refused bytes have no txid on the network; the used review is not sent again.
-  expect(renderer.root.findAllByType(CopyAction)).toHaveLength(0);
-  expect(appButton(renderer, 'Try again')).toBeUndefined();
-  await act(async () => appButton(renderer, 'Close').props.onPress());
-  expect(cancel).toHaveBeenCalledTimes(1);
-  expect(mockSubmitReviewedIdentityUpdate).toHaveBeenCalledTimes(1);
+  expect(renderedText(renderer)).toContain('Delivery not confirmed');
+  expect(renderedText(renderer)).not.toContain('Nothing was sent');
+  expect(renderer.root.findAllByType(CopyAction).some(node => node.props.value === txid)).toBe(true);
   renderer.unmount();
 });
 

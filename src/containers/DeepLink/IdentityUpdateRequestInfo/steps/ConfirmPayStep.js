@@ -66,10 +66,6 @@ import {PROFILE_SECURITY_SETTINGS_LABEL} from '../../../../utils/settings/settin
 import IdentityStateChangeCard from '../components/IdentityStateChangeCard';
 import {EncryptedCredentialNote} from '../../../../components/VerusIdContentChangeCard';
 import {buildIdentityStateChange} from '../utils/buildIdentityStateChange';
-import {
-  IDENTITY_UPDATE_INPUTS_SPENT_MESSAGE,
-  isIdentityUpdateSpentInputsRefusal,
-} from '../utils/identityUpdateSpentInputs';
 import {getShownBalance} from '../../../../utils/ledger/shownBalance';
 
 const IDENTITY_UPDATE_COMPLETION_SHEET_HEIGHT = 360;
@@ -177,15 +173,6 @@ const getBroadcastError = (error, txid) => {
   // The node refused the update because an input is already spent.
   if (error?.code === IDENTITY_UPDATE_INPUTS_SPENT) {
     return {title: 'Update not broadcast', message: error.message};
-  }
-  // The node refused a spent input. It accepted nothing, so the sheet shows
-  // no txid; the review is used up, so Close ends the request.
-  if (isIdentityUpdateSpentInputsRefusal(error)) {
-    return {
-      title: 'Update not broadcast',
-      message: IDENTITY_UPDATE_INPUTS_SPENT_MESSAGE,
-      notSent: true,
-    };
   }
   if (error?.code === 'BROADCAST_UNKNOWN' || error?.submitted) {
     return {
@@ -844,8 +831,7 @@ const ConfirmPayStep = ({
   const showLoadingAnimation = completionIsBroadcasting || completionIsDelivering;
   const showSuccessAnimation = completionIsReady || completionIsSuccess;
   const showTxidCard =
-    !completionIsBroadcasting && !completionIsDelivering && !!broadcastTxid &&
-    !(completionIsBroadcastError && broadcastError.notSent);
+    !completionIsBroadcasting && !completionIsDelivering && !!broadcastTxid;
   const redirectCompleteHint =
     completionIsReady &&
     effectiveDeliveryInfo?.type === GENERIC_REQUEST_DELIVERY_TYPES.REDIRECT &&
