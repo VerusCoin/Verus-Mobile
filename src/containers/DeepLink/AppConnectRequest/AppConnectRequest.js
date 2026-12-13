@@ -1340,13 +1340,15 @@ function AppConnectRequestContent({route, navigation}) {
           <AppButton
             // Redesign: a cancel would queue behind a sign-in that sends the
             // answer, so it waits until the sign-in has finished.
+            accessibilityLabel={activity === 'cancelling' ? 'Cancelling request' : 'Cancel'}
             disabled={activity === 'cancelling' || (busy && activity === 'signin')}
             height={56}
+            loading={activity === 'cancelling'}
             onPress={cancel}
             style={showPrimary ? styles.secondaryAction : undefined}
             themeMode={theme.mode}
             variant="secondary">
-            Cancel
+            {activity === 'cancelling' ? 'Cancelling' : 'Cancel'}
           </AppButton>
         )}
         {canLeave && stage !== 'fees' && (
@@ -1615,6 +1617,22 @@ function AppConnectRequestContent({route, navigation}) {
     binding.storageSystemID && binding.storageSystemID !== review?.systemId);
   const resultSheet = (() => {
     if (!resultStage) return null;
+    // A cancel can take many seconds: show the wait, with no action to press.
+    if (activity === 'cancelling' && loading) {
+      return {
+        mark: 'busy',
+        busyLabel: 'Cancelling request',
+        title: 'Cancelling request',
+        actions: (
+          <StatusSheetButton
+            accessibilityLabel="Cancelling request"
+            disabled
+            loading>
+            Cancelling
+          </StatusSheetButton>
+        ),
+      };
+    }
     const delivered = stage === DELIVERED;
     if (stage === WAITING) {
       return {
@@ -1820,13 +1838,15 @@ function AppConnectRequestContent({route, navigation}) {
               />
               {stage !== 'fees' && canCancel && (
                 <AppButton
+                  accessibilityLabel={activity === 'cancelling' ? 'Cancelling request' : 'Cancel'}
                   disabled={activity === 'cancelling'}
                   height={56}
+                  loading={activity === 'cancelling'}
                   onPress={cancel}
                   style={styles.secondaryAction}
                   themeMode={theme.mode}
                   variant="secondary">
-                  Cancel
+                  {activity === 'cancelling' ? 'Cancelling' : 'Cancel'}
                 </AppButton>
               )}
               {stage !== 'fees' && canLeave && (
