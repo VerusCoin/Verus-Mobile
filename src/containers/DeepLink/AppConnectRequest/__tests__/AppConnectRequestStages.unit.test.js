@@ -167,6 +167,25 @@ it('shows the review with Continue, then the fee review with the slide', async (
   expect(mockApprove).toHaveBeenCalledTimes(1);
 });
 
+it('names the shared storage VerusID in the fee review', async () => {
+  mockReview = {...baseReview(AUTHORIZATION_STATUS.REVIEW), requiresSharedStorage: true, storageBindings: [{storageIdentity: 'iStore'}]};
+  mockApprove.mockImplementation(async (jobId, selection, context) => {
+    await context.confirmFees({
+      systemID: 'iSys',
+      identityID: 'iUser',
+      transactionCount: 1,
+      fees: [{currency: 'iSys', atomic: '10000', coins: '0.0001', ticker: 'VRSCTEST'}],
+    });
+    return {status: AUTHORIZATION_STATUS.WAITING};
+  });
+  const view = await render();
+  await act(async () => {
+    pressable(view, 'Continue').props.onPress();
+  });
+  await flush();
+  expect(texts(view)).toEqual(expect.arrayContaining(['Shared storage', 'iStore']));
+});
+
 it.each([
   [AUTHORIZATION_STATUS.WAITING, 'Connection sent', 'Go to Home'],
   [AUTHORIZATION_STATUS.CONFIRMED, 'Connected', 'Notify app'],

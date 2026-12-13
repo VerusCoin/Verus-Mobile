@@ -1387,6 +1387,17 @@ function AppConnectRequestContent({route, navigation}) {
     if (giftTotal) {
       rows.push(<FactRow key="gift" label="Gift from the app" value={`${giftTotal.amount} ${giftTotal.name}`} />);
     }
+    // Name the storage VerusIDs this payment binds, on the network it pays on.
+    // A gift "To <storage>" row below already names its own storage.
+    const giftStorageIDs = new Set((giftAllocation?.storage || []).map(allocation => allocation.identityID));
+    const boundStorage = [...new Set(storageBindings
+      .filter(binding => binding.storageIdentity &&
+        (binding.storageSystemID || review.systemId) === feeReview.systemID &&
+        !giftStorageIDs.has(binding.storageIdentity))
+      .map(binding => identityName(binding.storageIdentity, binding.storageSystemID || review.systemId)))];
+    if (boundStorage.length) {
+      rows.push(<FactRow key="storage" label="Shared storage" value={boundStorage.join(', ')} />);
+    }
     if (fees.length) {
       fees.forEach(fee => rows.push(
         <FactRow key={`fee:${fee.currency}`} label="Network fee" value={`${fee.coins} ${fee.ticker}`} />,
