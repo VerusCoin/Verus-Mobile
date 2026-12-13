@@ -419,3 +419,51 @@ it('leaves a cleared flow quietly after sign-out instead of showing unsupported-
   expect(dispatchedActions()).toEqual([{type: 'RESET_DEEPLINK', expectedRequestId: 1}]);
   expect(props.navigation.dispatch).toHaveBeenCalledWith(expect.objectContaining({routes: [{name: 'SignedOutStack'}]}));
 });
+
+// The stack emits beforeRemove for the route a replace removes, and the
+// request's reset clears the link, so the route renders its ended state while
+// the stack still lists it. The hand-over must not exit to Home over the
+// Connect screen (device defect 2026-12-13: "Opening request", then Home).
+describe('authorization hand-over by replace', () => {
+  const handOverNavigation = () => {
+    const listeners = [];
+    const navigation = {
+      dispatch: jest.fn(),
+      navigate: jest.fn(),
+      addListener: jest.fn((type, listener) => {
+        const entry = {type, listener};
+        listeners.push(entry);
+        return () => listeners.splice(listeners.indexOf(entry), 1);
+      }),
+      replace: jest.fn(name => {
+        const event = {data: {action: {type: 'REPLACE', payload: {name}}}, preventDefault: jest.fn()};
+        listeners.filter(entry => entry.type === 'beforeRemove').forEach(entry => entry.listener(event));
+        navigation.route = name;
+      }),
+    };
+    navigation.route = 'VerifyDeepLink';
+    return navigation;
+  };
+
+  it.each([
+    ['a new job', () => mockFindAuthorization.mockResolvedValue(null), 'authorization-job'],
+    ['a saved job', () => mockFindAuthorization.mockResolvedValue({id: 'saved-job'}), 'saved-job'],
+  ])('stays on the Connect screen for %s', async (label, arrange, jobId) => {
+    arrange();
+    props.navigation = handOverNavigation();
+    mockDispatch.mockImplementation(action => {
+      if (action.type === 'RESET_DEEPLINK' && action.expectedRequestId === mockState.deeplink.requestId) {
+        mockState = {...mockState, deeplink: {id: null, data: {}, requestId: mockState.deeplink.requestId}};
+      }
+    });
+    mockState.deeplink.data = hex('authorization');
+    const view = await mount();
+    expect(props.navigation.replace).toHaveBeenCalledWith('AppAuthorizationRequestInfo', {jobId});
+    // The hand-over ended this route's request; the route now renders its ended state.
+    expect(dispatchedActions()).toEqual([{type: 'RESET_DEEPLINK', expectedRequestId: 1}]);
+    await act(async () => view.update(<DeepLink {...props} />));
+    expect(props.navigation.dispatch).not.toHaveBeenCalled();
+    expect(props.navigation.navigate).not.toHaveBeenCalled();
+    expect(props.navigation.route).toBe('AppAuthorizationRequestInfo');
+  });
+});
