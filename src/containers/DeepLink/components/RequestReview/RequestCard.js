@@ -12,6 +12,10 @@ import {
 } from '../../../../utils/deeplink/genericRequestDelivery';
 import {getSystemNameFromSystemId} from '../../../../utils/CoinData/CoinData';
 import {unixToDate} from '../../../../utils/math';
+import {
+  shortenNameParts,
+  withNameBreaks,
+} from '../../../../utils/fullyqualifiedname';
 import DeepLinkRequesterSheet from './DeepLinkRequesterSheet';
 import RequestName from './RequestName';
 import useRequestRequester from './useRequestRequester';
@@ -84,11 +88,14 @@ const RequestCard = ({
   const canOpenDetails = source.verified && requesterPressable;
   const RequesterRow = canOpenDetails ? TouchableOpacity : View;
 
-  // A name this long cannot share the sentence: one unbroken word wider than
-  // the line is cut inside the word. It gets its own line, shrinks to fit
-  // (down to 70%), and only then gets a middle ellipsis.
+  // A name this long cannot share the sentence. It gets its own line and wraps
+  // only after a dot. A part over 16 characters gets a middle ellipsis in JS;
+  // the native shrink and ellipsis do not work together on Android.
   const longActionName =
     !!actionName && String(actionName).length > ACTION_NAME_INLINE_MAX;
+  const displayActionName = longActionName
+    ? withNameBreaks(shortenNameParts(String(actionName)))
+    : actionName;
   const inlineAction = [action, actionName, actionSuffix]
     .filter(Boolean)
     .join(' ');
@@ -137,12 +144,9 @@ const RequestCard = ({
               <>
                 <Text style={styles.compactAction}>{action}</Text>
                 <Text
-                  adjustsFontSizeToFit
-                  minimumFontScale={0.7}
-                  numberOfLines={1}
-                  ellipsizeMode="middle"
+                  accessibilityLabel={String(actionName)}
                   style={[styles.compactAction, styles.actionNameLine]}>
-                  {actionName}
+                  {displayActionName}
                 </Text>
                 {!!actionSuffix && (
                   <Text style={styles.compactAction}>{actionSuffix}</Text>
@@ -162,12 +166,9 @@ const RequestCard = ({
                 <>
                   <Text style={styles.actionText}>{action}</Text>
                   <Text
-                    adjustsFontSizeToFit
-                    minimumFontScale={0.7}
-                    numberOfLines={1}
-                    ellipsizeMode="middle"
+                    accessibilityLabel={String(actionName)}
                     style={styles.actionText}>
-                    {actionName}
+                    {displayActionName}
                   </Text>
                   {!!actionSuffix && (
                     <Text style={styles.actionText}>{actionSuffix}</Text>
