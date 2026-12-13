@@ -1662,7 +1662,7 @@ function AppConnectRequestContent({route, navigation}) {
         actions: (
           <>
             <StatusSheetButton
-              accessibilityLabel={loading ? 'Checking confirmation' : undefined}
+              accessibilityLabel={loading ? 'Checking confirmation' : notifyLabel}
               disabled={loading}
               onPress={notifyApp}>
               {notifyLabel}

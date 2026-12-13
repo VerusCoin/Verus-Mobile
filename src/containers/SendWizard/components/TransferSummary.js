@@ -132,6 +132,7 @@ export const TransferNode = ({
       <ValueContainer
         accessible={hideAmounts || (canCopy && withInfo) || undefined}
         accessibilityLabel={hideAmounts ? 'Balance hidden' : undefined}
+        key={hideAmounts ? 'hidden' : 'shown'}
         {...(withInfo ? copyProps : {})}
         style={[styles.value, withInfo && styles.valueInfo]}>
         <CopyFeedback
