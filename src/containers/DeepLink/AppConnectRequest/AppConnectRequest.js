@@ -1625,6 +1625,8 @@ function AppConnectRequestContent({route, navigation}) {
         title: 'Cancelling request',
         actions: (
           <StatusSheetButton
+            // Own key: Android keeps this label on a reused button (Done).
+            key="cancelling"
             accessibilityLabel="Cancelling request"
             disabled
             loading>
