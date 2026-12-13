@@ -8,6 +8,7 @@ let mockCoins;
 jest.mock('react-native', () => ({
   SafeAreaView: 'SafeAreaView', ScrollView: 'ScrollView',
   TouchableOpacity: 'TouchableOpacity', View: 'View',
+  StyleSheet: {create: value => value},
 }));
 jest.mock('react-native-paper', () => ({Portal: 'Portal', Text: 'Text'}));
 jest.mock('react-native-safe-area-context', () => ({useSafeAreaInsets: () => ({bottom: 0})}));
@@ -134,6 +135,31 @@ it('shows the app scope, primary index, selected user and response recipient', a
   expect(content).not.toContain('Your signing identity');
 });
 
+it('attributes the request to D on behalf of A while the signer action still opens D', async () => {
+  props = {
+    ...props,
+    appOrDelegatorID: 'iScope',
+    appOrDelegatorFqn: 'scope@',
+  };
+  const view = await mount();
+  expect(text(view)).toContain(
+    'requester@ on behalf of scope@ is requesting a private encryption address',
+  );
+  const signerRow = view.root.findAllByType('TouchableOpacity').find(
+    node => node.props.accessibilityLabel ===
+      'requester@ on behalf of scope@. View signer requester@.',
+  );
+  expect(signerRow).toBeDefined();
+  expect(signerRow.props.accessibilityRole).toBe('button');
+  for (const label of signerRow.findAllByType('Text')) {
+    expect(label.props.numberOfLines).toBeUndefined();
+  }
+  act(() => signerRow.props.onPress());
+  await view.root.findByType('IdentityModal').props.loadVerusId();
+  expect(mockGetIdentity).toHaveBeenCalledWith(systemID, 'iSigner');
+  expect(text(view)).toContain('App Scope • iScope');
+});
+
 it('shows an unregistered nested identity and its independent index', async () => {
   props = {...props, hasDerivationID: true, derivationIdentityID: 'iUnregistered', secondaryDerivationNumber: 0};
   const view = await mount();
@@ -144,6 +170,7 @@ it('shows an unregistered nested identity and its independent index', async () =
 
 it('uses the canonical PBaaS signer system for identity lookup and the decrypt command', async () => {
   props = {...props, signerSystemID: otherSystemID, signerSystemName: 'Other Chain'};
+  mockLoadIds.mockResolvedValue({linked_ids: {OTHER: {[userID]: 'user@'}}});
   const view = await mount();
   expect(text(view)).toContain('Other Chain');
   act(() => button(view, 'requester@').props.onPress());
@@ -158,7 +185,10 @@ it('uses the canonical PBaaS signer system for identity lookup and the decrypt c
 it.each(['VRSC', 'VRSCTEST'])('preserves the %s daemon command', async chain => {
   const testSystem = toIAddress('VRSCTEST', 'VRSCTEST');
   const signerSystemID = chain === 'VRSC' ? systemID : testSystem;
-  mockCoins[signerSystemID] = {id: chain, system_id: signerSystemID};
+  mockCoins[chain] = mockCoins[signerSystemID] = {id: chain, system_id: signerSystemID, testnet: chain === 'VRSCTEST'};
+  mockLoadIds.mockResolvedValue({linked_ids: {[chain]: {[userID]: 'user@'}}});
+  props.request.isTestnet = () => chain === 'VRSCTEST';
+  if (chain === 'VRSCTEST') mockState.authentication.activeAccount.testnetOverrides = {VRSC: chain};
   props = {...props, signerSystemID, signerSystemName: chain};
   const view = await mount();
   await act(async () => button(view, 'Approve').props.onPress());
@@ -188,6 +218,7 @@ it('filters the picker and auto-selects only the required identity', async () =>
 });
 
 it('auto-selects a required system outside the default chain and passes it through approval', async () => {
+  props.signerSystemID = otherSystemID;
   props.request = constrainedRequest([[RecipientConstraint.REQUIRED_SYSTEM, otherSystemID]]);
   mockLoadIds.mockResolvedValue({linked_ids: {
     VRSC: {[userID]: 'default-user@'}, OTHER: {[userID]: 'other-chain-user@'},
@@ -199,6 +230,16 @@ it('auto-selects a required system outside the default chain and passes it throu
   expect(mockProcess.mock.calls[0][0]).toMatchObject({
     responseSignerID: userID, responseSignerSystemID: otherSystemID,
   });
+});
+
+it('omits a linked copy of the same identity on a different system', async () => {
+  mockLoadIds.mockResolvedValue({linked_ids: {
+    VRSC: {[userID]: 'native-user@'}, OTHER: {[userID]: 'imported-user@'},
+  }});
+  const view = await mount();
+  act(() => button(view, 'Your selected identity').props.onPress());
+  expect(text(view)).toContain('native-user@');
+  expect(text(view)).not.toContain('imported-user@');
 });
 
 it('filters parent constraints using the current immediate parent on the selected system', async () => {
@@ -256,6 +297,35 @@ it('invalidates a prepared response when the selected identity is no longer elig
   expect(props.next).not.toHaveBeenCalled();
   expect(text(view)).not.toContain('ready to send');
   expect(button(view, 'Approve').props.disabled).toBe(true);
+});
+
+it('keeps approval and its result when replay bookkeeping rewrites the shared encrypted service', async () => {
+  const processing = deferred();
+  mockProcess.mockReturnValueOnce(processing.promise);
+  const view = await mount();
+  let pending;
+  await act(async () => { pending = button(view, 'Approve').props.onPress(); });
+
+  // Reserving the delegated step changes service ciphertext, not linked IDs.
+  mockState.services.stored[VERUSID_SERVICE_ID] = {delegatedReceipt: 'new ciphertext'};
+  expect(mockProcess.mock.calls[0][0].assertActive).not.toThrow();
+  await update(view);
+  expect(mockProcess.mock.calls[0][0].assertActive).not.toThrow();
+  await act(async () => {
+    processing.resolve({
+      responseDetail: {encryptedData: 'frozen ciphertext'},
+      encryptedDescriptorJson: {objectdata: 'frozen ciphertext'},
+    });
+    await pending;
+  });
+
+  expect(text(view)).toContain('ready to send');
+  expect(mockAlert).not.toHaveBeenCalled();
+  await act(async () => button(view, 'Continue').props.onPress());
+  expect(props.next).toHaveBeenCalledWith(
+    expect.objectContaining({details: [{encryptedData: 'frozen ciphertext'}]}), [0],
+  );
+  expect(mockProcess).toHaveBeenCalledTimes(1);
 });
 
 it('keeps the response private until Continue and prevents duplicate approval', async () => {

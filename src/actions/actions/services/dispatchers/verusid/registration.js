@@ -8,6 +8,7 @@ import {
 import {modifyServiceStoredDataForUser} from '../services';
 import {
   registrationCommitmentFee,
+  registrationDeletionCovers,
   registrationDeletionKind,
 } from '../../../../../utils/identityRegistration/deletion';
 import {
@@ -368,6 +369,36 @@ export const clearRegistrationJobs = async requestContext => {
   return publishCollection({}, context);
 };
 
+const withoutJob = (current, storedJobs, jobId, context) => {
+  const remaining = {...storedJobs};
+  delete remaining[jobId];
+
+  return {
+    ...current,
+    registration_jobs: {
+      version: COLLECTION_VERSION,
+      accountHash: context.sessionScope.accountHash,
+      jobs: remaining,
+    },
+  };
+};
+
+const publishRemoval = (data, jobId, context) => {
+  assertRegistrationSession(context);
+  publishCollection(readCollection(data, context).jobs, context);
+  reconciliationChecks.delete(`${context.sessionScope.accountHash}:${context.sessionScope.sessionEpoch}:${jobId}`);
+
+  return {jobId};
+};
+
+const registrationChanged = message => {
+  const error = new Error(message);
+  error.code = 'REGISTRATION_CHANGED';
+  return error;
+};
+
+// Removes the exact record a caller has just verified, such as a registration
+// that was linked to the wallet.
 export const removeRegistrationJob = async (jobId, expectedRevision, requestContext) => {
   const context = assertRegistrationSession(requestContext);
   const data = await modifyServiceStoredDataForUser(current => {
@@ -381,35 +412,39 @@ export const removeRegistrationJob = async (jobId, expectedRevision, requestCont
     assertJobAccount(job, context);
 
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision !== job.revision) {
-      const error = new Error('Registration changed. Review it again before deleting.');
-      error.code = 'REGISTRATION_CHANGED';
-      throw error;
+      throw registrationChanged('Registration changed. Review it again before deleting.');
     }
 
-    if (!registrationDeletionKind(job)) {
-      const error = new Error('A signed registration must be retained until its confirmation is verified.');
-      error.code = 'REGISTRATION_NOT_DELETABLE';
-      throw error;
-    }
-
-    const remaining = {...storedJobs};
-    delete remaining[jobId];
-
-    return {
-      ...current,
-      registration_jobs: {
-        version: COLLECTION_VERSION,
-        accountHash: context.sessionScope.accountHash,
-        jobs: remaining,
-      },
-    };
+    return withoutJob(current, storedJobs, jobId, context);
   }, VERUSID_SERVICE_ID, context.sessionScope.accountHash, context);
 
-  assertRegistrationSession(context);
-  publishCollection(readCollection(data, context).jobs, context);
-  reconciliationChecks.delete(`${context.sessionScope.accountHash}:${context.sessionScope.sessionEpoch}:${jobId}`);
+  return publishRemoval(data, jobId, context);
+};
 
-  return {jobId};
+// The owner's deletion is allowed at every stage. It depends only on the saved
+// record and the warning that was accepted: not on the network, on work in
+// progress, or on the receipt still being readable in full, which the record's
+// public summary does not need.
+export const deleteRegistrationJob = async (jobId, confirmedKind, requestContext) => {
+  const context = assertRegistrationSession(requestContext);
+  const data = await modifyServiceStoredDataForUser(current => {
+    assertRegistrationSession(context);
+    const {storedJobs, jobs} = readCollection(current, context);
+
+    // Already removed. Publishing below drops any list entry that remains.
+    if (!Object.prototype.hasOwnProperty.call(storedJobs, jobId)) return current;
+
+    // More is now at stake than the warning described. Publish what is saved,
+    // so that the warning shown next is the one that applies.
+    if (!registrationDeletionCovers(confirmedKind, registrationDeletionKind(jobs[jobId]))) {
+      publishCollection(jobs, context);
+      throw registrationChanged('Registration changed. Review its current status before deleting it.');
+    }
+
+    return withoutJob(current, storedJobs, jobId, context);
+  }, VERUSID_SERVICE_ID, context.sessionScope.accountHash, context);
+
+  return publishRemoval(data, jobId, context);
 };
 
 const reconciliationInFlight = new Set();
@@ -426,10 +461,10 @@ export const refreshRegistrationJobs = async requestContext => {
   reconciliationInFlight.add(scopeKey);
 
   try {
-    const jobs = await loadCollection(context, collection => {
-      publishCollection(collection.jobs, context);
-      return collection.jobs;
-    });
+    const {jobs, summaries} = await loadCollection(context, collection => ({
+      jobs: collection.jobs,
+      summaries: publishCollection(collection.jobs, context),
+    }));
 
     const now = Date.now();
     const candidates = Object.values(jobs).filter(job => {
@@ -441,6 +476,10 @@ export const refreshRegistrationJobs = async requestContext => {
     }).sort((a, b) =>
       (reconciliationChecks.get(`${scopeKey}:${a.id}`)?.nextCheck || 0) -
       (reconciliationChecks.get(`${scopeKey}:${b.id}`)?.nextCheck || 0));
+
+    // The initial read already published these jobs. With no reconciliation to
+    // perform, another read would only decrypt and publish the same collection.
+    if (!candidates.length) return summaries;
 
     // Resolve at runtime because the orchestration layer also uses job storage.
     // Keep each refresh bounded when a profile contains many pending names.

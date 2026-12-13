@@ -1,209 +1,130 @@
-jest.setTimeout(60000)
-
-import { 
-  getUnspent,
-  getUnspentFormatted
-} from '../../../api/channels/electrum/callCreators'
-
+import axios from 'axios';
+import {networks, Transaction} from 'bitgo-utxo-lib';
+import {URL} from 'url';
+import store from '../../../../store/index';
+import {getUnspentFormatted, verifyUtxos} from '../../../api/channels/electrum/callCreators';
+import {clearVerifiedParents} from '../../../vrpc/verifiedParentTransaction';
+import {getParsedTransactionId} from '../../../api/channels/electrum/transactionId';
 import {
-  MOCK_USER_OBJ_BALANCE_LARGE_VRSC,
-  MOCK_USER_OBJ_BALANCE_SMALL_VRSC,
-  MOCK_USER_OBJ_BALANCE_SMALL_KMD
-} from '../../../../tests/helpers/MockAuthData'
+  gotten_blocks,
+  gotten_utxos,
+  merkle_roots,
+  unspent_utxos,
+} from '../../../../../__mocks__/react-native-fetch/mocked_results/blockchain_data';
 
-import {
-  getTempActiveCoin,
-} from '../../../../tests/helpers/MockAuthData'
+jest.mock('axios', () => ({create: jest.fn(() => ({})), get: jest.fn()}));
+jest.mock('../../../../actions/actionCreators', () => ({}));
+jest.mock('../../../api/channels/electrum/proxyServers', () => ({
+  httpsEnabled: true,
+  proxyServers: ['proxy.example'],
+}));
+jest.mock('../../../../store/index', () => ({getState: jest.fn()}));
 
-jest.mock('agama-wallet-lib/src/electrum-servers')
+const coin = {
+  id: 'VRSC',
+  electrum_endpoints: ['list.example:50001:t', 'proof.example:50001:t'],
+};
+const wallet = {
+  keys: {VRSC: {electrum: {addresses: ['RY7eX5Pm2vJV9SXh2CMC1higVYzLrUeukD']}}},
+};
+const recorded = unspent_utxos[0];
 
-describe('Unspent utxo fetcher for BTC based coins', () => {
-  it('can fetch unspent VRSC utxos for user', () => {
-    return getUnspent(getTempActiveCoin('VRSC', true, 200, {listunspent: [10], getcurrentblock: [118329], server_version: ["ElectrumX"]}), MOCK_USER_OBJ_BALANCE_LARGE_VRSC)
-    .then(res => {
-      expect(res).toHaveProperty('result')
-      expect(res).toHaveProperty('blockHeight')
-      expect(res).toHaveProperty('electrumUsed')
-      expect(res).toHaveProperty('electrumVersion')
+// Seed normal server discovery with known live endpoints. The transport still
+// selects the Electrum host, constructs the request and parses each response.
+beforeEach(() => {
+  jest.clearAllMocks();
+  clearVerifiedParents();
+  const endpoints = ['proxy.example', ...coin.electrum_endpoints];
+  store.getState.mockReturnValue({
+    headers: {headers: {}},
+    electrum: {
+      goodServers: Object.fromEntries(endpoints.map(host => [
+        host, {goodServer: host, testResult: {result: recorded.height + 1}},
+      ])),
+      badServers: {},
+      serverVersions: Object.fromEntries(coin.electrum_endpoints.map(host => [host, 1])),
+    },
+  });
+});
 
-      expect(res.result).not.toHaveProperty('error')
-      expect(typeof res.result).toBe('object')
-    })
-  })
+it('lists 1,500 outputs and authenticates only the selected ones, with one raw request per funding transaction', async () => {
+  const parent = Transaction.fromHex(gotten_utxos[recorded.tx_hash], networks.vrsc);
+  const output = parent.outs[recorded.tx_pos];
+  const parents = new Map();
+  const unspent = [];
 
-  
-  it('can fetch unspent VRSC utxos for user in formatted form from large address (1500 UTXOS) without verification', () => {
-    return getUnspentFormatted(getTempActiveCoin('VRSC', true, 200, {getblockinfo: [], getmerkle: [], listunspent: [1500], getcurrentblock: [118329], server_version: ["ElectrumX"]}), MOCK_USER_OBJ_BALANCE_LARGE_VRSC, false, false, false)
-    .then(res => {
-      let _utxoList = res.utxoList
-      expect(_utxoList.length).toBeGreaterThan(0)
+  // Use distinct outpoints with a deliberately incorrect index value.
+  parent.outs = Array(15).fill(output);
+  for (let index = 0; index < 100; index++) {
+    parent.locktime = index;
+    const txid = getParsedTransactionId(parent);
+    parents.set(txid, parent.toHex());
 
-      _utxoList.forEach((value, index) => {
-        expect(_utxoList[index]).toHaveProperty('txid')
-        expect(_utxoList[index]).toHaveProperty('vout')
-        expect(_utxoList[index]).toHaveProperty('address')
-        expect(_utxoList[index]).toHaveProperty('amountSats')
-        expect(_utxoList[index]).toHaveProperty('interestSats')
-        expect(_utxoList[index]).toHaveProperty('blockHeight')
-        expect(_utxoList[index]).toHaveProperty('confirmations')
-        expect(_utxoList[index]).toHaveProperty('verifiedMerkle')
-        expect(_utxoList[index]).toHaveProperty('verifiedTxid')
-        expect(_utxoList[index]).toHaveProperty('merkleRoot')
-  
-        expect(_utxoList[index].merkleRoot).toBe(null)
-        expect(_utxoList[index].verifiedMerkle).toBe(false)
-        expect(_utxoList[index].verifiedTxid).toBe(false)
-        expect(_utxoList[index].interestSats).toBe(0)
-      })
-      
-      expect(res).not.toHaveProperty('error')
-      expect(typeof res).toBe('object')
-    })
-  })
+    parent.outs.forEach((_, vout) => {
+      unspent.push({...recorded, tx_hash: txid, tx_pos: vout, value: 1});
+    });
+  }
 
-  it('can fetch unspent VRSC utxos for user in formatted form from small address with merkle verification only', () => {
-    return getUnspentFormatted(getTempActiveCoin('VRSC', true, 200, {getblockinfo: [], getmerkle: [], listunspent: [10], getcurrentblock: [118329], server_version: ["ElectrumX"]}), MOCK_USER_OBJ_BALANCE_SMALL_VRSC, true, false, false)
-    .then(res => {
-      let _utxoList = res.utxoList
+  axios.get.mockImplementation(async url => {
+    const {pathname, searchParams} = new URL(url);
+    if (pathname === '/api/listunspent') return {data: {result: unspent}};
+    if (pathname === '/api/gettransaction') {
+      return {data: {result: parents.get(searchParams.get('txid'))}};
+    }
+    throw new Error('Unexpected request: ' + pathname);
+  });
 
-      expect(_utxoList.length).toBeGreaterThan(0)
-      _utxoList.forEach((value, index) => {
-        expect(_utxoList[index]).toHaveProperty('txid')
-        expect(_utxoList[index]).toHaveProperty('vout')
-        expect(_utxoList[index]).toHaveProperty('address')
-        expect(_utxoList[index]).toHaveProperty('amountSats')
-        expect(_utxoList[index]).toHaveProperty('interestSats')
-        expect(_utxoList[index]).toHaveProperty('blockHeight')
-        expect(_utxoList[index]).toHaveProperty('confirmations')
-        expect(_utxoList[index]).toHaveProperty('verifiedMerkle')
-        expect(_utxoList[index]).toHaveProperty('verifiedTxid')
-        expect(_utxoList[index]).toHaveProperty('merkleRoot')
-  
-        expect(_utxoList[index].merkleRoot).not.toBe(null)
-        expect(_utxoList[index].verifiedMerkle).toBe(true)
-        expect(_utxoList[index].verifiedTxid).toBe(false)
-        expect(_utxoList[index].interestSats).toBe(0)
-      })
+  const {utxoList} = await getUnspentFormatted(coin, wallet);
+  expect(utxoList).toHaveLength(1500);
+  expect(utxoList.every(utxo => !utxo.verifiedTxid && utxo.amountSats === 1)).toBe(true);
+  expect(axios.get).toHaveBeenCalledTimes(1);
 
-      expect(res).not.toHaveProperty('error')
-      expect(typeof res).toBe('object')
-    })
-  })
+  // Thirty selected outputs share two funding transactions.
+  const checked = await verifyUtxos(coin, utxoList.slice(0, 30), false);
+  expect(checked.utxoList).toHaveLength(30);
+  expect(checked.utxoList.every(utxo =>
+    utxo.verifiedTxid &&
+    !utxo.verifiedMerkle &&
+    utxo.verifiedValueSats === output.value &&
+    utxo.reportedValueSats === 1,
+  )).toBe(true);
+  expect(axios.get).toHaveBeenCalledTimes(3);
 
-  it('can fetch unspent VRSC utxos for user in formatted form from small address with txid verification only', () => {
-    return getUnspentFormatted(getTempActiveCoin('VRSC', true, 200, {getblockinfo: [], gettransaction: [], listunspent: [10], getcurrentblock: [118329], server_version: ["ElectrumX"]}), MOCK_USER_OBJ_BALANCE_SMALL_VRSC, false, true, false)
-    .then(res => {
-      let _utxoList = res.utxoList
+  // A later selection reuses the parents verified this session.
+  await verifyUtxos(coin, utxoList.slice(15, 45), false);
+  expect(axios.get).toHaveBeenCalledTimes(4);
+});
 
-      expect(_utxoList.length).toBeGreaterThan(0)
-      _utxoList.forEach((value, index) => {
-        expect(_utxoList[index]).toHaveProperty('txid')
-        expect(_utxoList[index]).toHaveProperty('vout')
-        expect(_utxoList[index]).toHaveProperty('address')
-        expect(_utxoList[index]).toHaveProperty('amountSats')
-        expect(_utxoList[index]).toHaveProperty('interestSats')
-        expect(_utxoList[index]).toHaveProperty('blockHeight')
-        expect(_utxoList[index]).toHaveProperty('confirmations')
-        expect(_utxoList[index]).toHaveProperty('verifiedMerkle')
-        expect(_utxoList[index]).toHaveProperty('verifiedTxid')
-        expect(_utxoList[index]).toHaveProperty('merkleRoot')
-  
-        expect(_utxoList[index].merkleRoot).toBe(null)
-        expect(_utxoList[index].verifiedMerkle).toBe(false)
-        expect(_utxoList[index].verifiedTxid).toBe(true)
-        expect(_utxoList[index].interestSats).toBe(0)
-      })
+it('matches a recorded Merkle proof from a different host than the one that listed the output', async () => {
+  const requests = [];
+  axios.get.mockImplementation(async url => {
+    const {pathname, searchParams} = new URL(url);
+    requests.push([pathname, searchParams.get('ip')]);
+    const txid = searchParams.get('txid');
+    const height = searchParams.get('height');
+    const replies = {
+      '/api/listunspent': [recorded],
+      '/api/gettransaction': gotten_utxos[txid],
+      '/api/getmerkle': merkle_roots[txid + '-' + height],
+      '/api/getblockinfo': gotten_blocks[height],
+    };
+    return {data: {result: replies[pathname]}};
+  });
 
-      expect(res).not.toHaveProperty('error')
-      expect(typeof res).toBe('object')
-    })
-  })
-
-  it('can fetch unspent VRSC utxos for user in formatted form from small address with txid and merkle verification', () => {
-    return getUnspentFormatted(getTempActiveCoin('VRSC', true, 200, {getblockinfo: [], getmerkle: [], gettransaction: [], listunspent: [10], getcurrentblock: [118329], server_version: ["ElectrumX"]}), MOCK_USER_OBJ_BALANCE_SMALL_VRSC, true, true, false)
-    .then(res => {
-      let _utxoList = res.utxoList
-
-      expect(_utxoList.length).toBeGreaterThan(0)
-      _utxoList.forEach((value, index) => {
-        expect(_utxoList[index]).toHaveProperty('txid')
-        expect(_utxoList[index]).toHaveProperty('vout')
-        expect(_utxoList[index]).toHaveProperty('address')
-        expect(_utxoList[index]).toHaveProperty('amountSats')
-        expect(_utxoList[index]).toHaveProperty('interestSats')
-        expect(_utxoList[index]).toHaveProperty('blockHeight')
-        expect(_utxoList[index]).toHaveProperty('confirmations')
-        expect(_utxoList[index]).toHaveProperty('verifiedMerkle')
-        expect(_utxoList[index]).toHaveProperty('verifiedTxid')
-        expect(_utxoList[index]).toHaveProperty('merkleRoot')
-  
-        expect(_utxoList[index].merkleRoot).not.toBe(null)
-        expect(_utxoList[index].verifiedMerkle).toBe(true)
-        expect(_utxoList[index].verifiedTxid).toBe(true)
-        expect(_utxoList[index].interestSats).toBe(0)
-      })
-
-      expect(res).not.toHaveProperty('error')
-      expect(typeof res).toBe('object')
-    })
-  })
-
-  //TODO: Add mock data in for Electrum server versions > 1.4
-  /*it('can fetch unspent KMD utxos for user in formatted form from small address with interest', () => {
-    return getUnspentFormatted({}, getTempActiveCoin('KMD', true, 200, {listunspent: [10], gettransaction: [], getcurrentblock: [118329], server_version: ["ElectrumX 13.0.8", 1.4]}), MOCK_USER_OBJ_BALANCE_SMALL_KMD, false, false, false)
-    .then(res => {
-      let _utxoList = res.utxoList
-
-      expect(_utxoList.length).toBeGreaterThan(0)
-      _utxoList.forEach((value, index) => {
-        expect(_utxoList[index]).toHaveProperty('txid')
-        expect(_utxoList[index]).toHaveProperty('vout')
-        expect(_utxoList[index]).toHaveProperty('address')
-        expect(_utxoList[index]).toHaveProperty('amountSats')
-        expect(_utxoList[index]).toHaveProperty('interestSats')
-        expect(_utxoList[index]).toHaveProperty('blockHeight')
-        expect(_utxoList[index]).toHaveProperty('confirmations')
-        expect(_utxoList[index]).toHaveProperty('verifiedMerkle')
-        expect(_utxoList[index]).toHaveProperty('verifiedTxid')
-        expect(_utxoList[index]).toHaveProperty('merkleRoot')
-  
-        expect(_utxoList[index].merkleRoot).toBe(null)
-        expect(_utxoList[index].verifiedMerkle).toBe(false)
-        expect(_utxoList[index].verifiedTxid).toBe(true)
-        expect(_utxoList[index].interestSats).not.toBe(null)
-      })
-
-      expect(res).not.toHaveProperty('error')
-      expect(typeof res).toBe('object')
-    })
-  })
-
-  it('can fetch unspent KMD utxos for user in formatted form from small address without interest', () => {
-    return getUnspentFormatted({}, getTempActiveCoin('KMD', 'listunspent', true, 200, [10]), MOCK_USER_OBJ_BALANCE_SMALL_KMD, false, false, true)
-    .then(res => {
-      let _utxoList = res.utxoList
-
-      expect(_utxoList.length).toBeGreaterThan(0)
-      _utxoList.forEach((value, index) => {
-        expect(_utxoList[index]).toHaveProperty('txid')
-        expect(_utxoList[index]).toHaveProperty('vout')
-        expect(_utxoList[index]).toHaveProperty('address')
-        expect(_utxoList[index]).toHaveProperty('amountSats')
-        expect(_utxoList[index]).toHaveProperty('interestSats')
-        expect(_utxoList[index]).toHaveProperty('blockHeight')
-        expect(_utxoList[index]).toHaveProperty('confirmations')
-        expect(_utxoList[index]).toHaveProperty('verifiedMerkle')
-        expect(_utxoList[index]).toHaveProperty('verifiedTxid')
-        expect(_utxoList[index]).toHaveProperty('merkleRoot')
-  
-        expect(_utxoList[index].merkleRoot).toBe(null)
-        expect(_utxoList[index].verifiedMerkle).toBe(false)
-        expect(_utxoList[index].verifiedTxid).toBe(false)
-        expect(_utxoList[index].interestSats).toBe(0)
-      })
-
-      expect(res).not.toHaveProperty('error')
-      expect(typeof res).toBe('object')
-    })
-  })*/
-})
+  const listed = await getUnspentFormatted(coin, wallet);
+  const {utxoList, rejected} = await verifyUtxos(coin, listed.utxoList, true, listed.firstServer);
+  expect(rejected).toEqual([]);
+  expect(utxoList).toHaveLength(1);
+  expect(utxoList[0]).toMatchObject({
+    amountSats: recorded.value,
+    verifiedTxid: true,
+    verifiedMerkle: true,
+    merkleRoot: gotten_blocks[recorded.height].merkle_root,
+  });
+  expect(requests).toEqual([
+    ['/api/listunspent', 'list.example'],
+    ['/api/gettransaction', 'list.example'],
+    ['/api/getmerkle', 'proof.example'],
+    ['/api/getblockinfo', 'list.example'],
+  ]);
+});

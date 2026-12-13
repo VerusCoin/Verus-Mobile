@@ -1,6 +1,11 @@
 import {
+  AppAuthorizationOutcome,
+  AppAuthorizationResponseDetails,
+  AppAuthorizationResponseOrdinalVDXFObject,
   AppEncryptionResponseDetails,
   AppEncryptionResponseOrdinalVDXFObject,
+  AuthenticationResponseDetails,
+  AuthenticationResponseOrdinalVDXFObject,
   DataDescriptor,
   DataResponseDetails,
   DataResponseOrdinalVDXFObject,
@@ -12,6 +17,25 @@ import {
 } from '../../deeplink/genericResponse/responseDeliverySecurity';
 
 describe('generic response delivery security', () => {
+  it('requires an encrypted reply for a storage list, including an empty one', () => {
+    const login = storageIdentities => ({
+      details: [new AuthenticationResponseOrdinalVDXFObject({
+        data: new AuthenticationResponseDetails({storageIdentities}),
+      })],
+    });
+
+    expect(() => assertNoPlaintextAppEncryptionResponse(login([]))).toThrow('must be encrypted');
+    expect(() => assertNoPlaintextAppEncryptionResponse(login(undefined))).not.toThrow();
+  });
+
+  it.each([AppAuthorizationOutcome.SUCCESS, AppAuthorizationOutcome.REJECTED, AppAuthorizationOutcome.FAILED])(
+    'requires encryption for authorization outcome %s even without channel keys', outcome => {
+      const detail = new AppAuthorizationResponseOrdinalVDXFObject({
+        data: new AppAuthorizationResponseDetails({outcome}),
+      });
+      expect(() => assertNoPlaintextAppEncryptionResponse({details: [detail]})).toThrow('must be encrypted');
+    },
+  );
   it.each([false, true])('rejects plaintext app encryption responses with spending key %s', returnESK => {
     const detail = new AppEncryptionResponseOrdinalVDXFObject({
       data: new AppEncryptionResponseDetails({

@@ -649,6 +649,8 @@ const GiftCardFund = props => {
     try {
       await loadLatestFundableCard(pendingFunding);
       const result = await broadcastGiftCardFunding({
+        activeAccount,
+        activeCoinsForUser,
         preflightPlan,
         pendingBroadcast: pendingFunding,
         loadPendingBroadcast: async () => {
