@@ -28,7 +28,7 @@ export const verusIdText = verusIdCopy;
 
 export const Body = ({children, muted = false, style}) => {
   const theme = useOnboardingTheme();
-  return <Text accessibilityLabel={typeof children === 'string' ? verusIdText(children) : undefined}
+  return <Text key={typeof children === 'string' ? 'labelled' : 'plain'} accessibilityLabel={typeof children === 'string' ? verusIdText(children) : undefined}
     style={[theme.typography.bodySm, {color: muted ? theme.colors.textSecondary : theme.colors.textPrimary}, style]}>
     {React.Children.map(children, child => wrapVerusIdNames(verusIdText(child)))}</Text>;
 };

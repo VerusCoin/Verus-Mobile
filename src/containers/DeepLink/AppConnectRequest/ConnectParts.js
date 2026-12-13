@@ -16,6 +16,7 @@ import TextAction from '../../../components/TextAction';
 import {createAcknowledgeSheetStyles} from '../../../components/AcknowledgeSheet';
 import {createSignedOutSheetStyles} from '../../../styles';
 import {useOnboardingTheme} from '../../../theme/onboarding';
+import {withNameBreaks} from '../../../utils/fullyqualifiedname';
 
 // The footer notice of the request review: one muted box, one icon, one line.
 export const ConnectNotice = ({children, tone = 'warning', accessibilityLiveRegion}) => {
@@ -101,7 +102,8 @@ export const FactRow = ({label, value, first}) => {
         {label}
       </Text>
       <Text style={[theme.typography.bodyMd, styles.factValue, {color: theme.colors.textPrimary}]}>
-        {value}
+        {/* A VerusID name wraps after a dot, never inside a name part. */}
+        {typeof value === 'string' && value.includes('@') ? withNameBreaks(value) : value}
       </Text>
     </View>
   );
@@ -311,7 +313,7 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   factFirst: {marginTop: 24},
-  factLabel: {flexShrink: 1},
+  factLabel: {flexShrink: 0},
   factValue: {flexShrink: 1, textAlign: 'right', fontWeight: '600'},
   roleRow: {
     flexDirection: 'row',

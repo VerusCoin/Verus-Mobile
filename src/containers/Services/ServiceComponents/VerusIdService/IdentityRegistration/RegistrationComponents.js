@@ -88,7 +88,8 @@ export const RegistrationPage = ({children, error, refreshing = false, onRefresh
 };
 
 export const ActionButton = ({children, onPress, disabled, busy, secondary = false, accessibilityLabel}) => (
-  <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel || (typeof children === 'string' ? children : undefined)}
+  <Pressable key={accessibilityLabel || typeof children === 'string' ? 'labelled' : 'plain'}
+    accessibilityRole="button" accessibilityLabel={accessibilityLabel || (typeof children === 'string' ? children : undefined)}
     accessibilityState={{disabled: !!disabled || !!busy, busy: !!busy}} disabled={disabled || busy} onPress={onPress}
     style={({pressed}) => [styles.button, {backgroundColor: secondary ? '#EBF6FF' : Colors.primaryColor, opacity: disabled || busy ? 0.5 : pressed ? 0.75 : 1}]}>
     {busy ? <ActivityIndicator color={secondary ? Colors.primaryColor : '#fff'} /> :

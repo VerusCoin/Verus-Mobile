@@ -38,7 +38,7 @@ export const useRegistrationStyles = () => {
 };
 export const RegistrationText = ({children, muted = false, style, ...props}) => {
   const styles = useRegistrationStyles();
-  return <Text accessibilityLabel={typeof children === 'string' ? verusIdCopy(children) : undefined}
+  return <Text key={typeof children === 'string' ? 'labelled' : 'plain'} accessibilityLabel={typeof children === 'string' ? verusIdCopy(children) : undefined}
     {...props} style={[muted ? styles.muted : styles.body, style]}>{wrapVerusIdNames(verusIdCopy(children))}</Text>;
 };
 export const RegistrationSkeleton = ({label = 'Loading costs'}) => {
