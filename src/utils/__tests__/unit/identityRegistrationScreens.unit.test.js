@@ -1390,7 +1390,7 @@ it.each(['registration_broadcast', 'registration_signed'])('warns before deletin
   expect(text).toContain('until block 1,284,536.');
   expect(text).toContain('Already paid0.0001 VRSC');
   expect(text).toContain('Can still be paid100 VRSC');
-  expect(sheet.props.message).toBe('If it confirms, the VerusID is created and 100 VRSC is spent. Add it with Link VerusID.');
+  expect(sheet.props.message).toBe('If it confirms, the VerusID is created and 100 VRSC is spent. Add it with Link VerusID. After you delete this registration, you cannot check, retry or finish it here. Paid fees do not come back.');
   expect(sheet.props.confirmLabel).toBe('Delete anyway');
   expect(sheet.props.destructive).toBe(true);
   await press(view.root.findAllByType(AppButton).find(node => node.props.children === 'Delete anyway'));

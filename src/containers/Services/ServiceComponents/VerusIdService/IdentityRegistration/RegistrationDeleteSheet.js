@@ -75,7 +75,7 @@ export const RegistrationDeleteSheet = ({review, visible, onClose, onDelete}) =>
   } else if (state === 'linkable') {
     message = 'This removes the saved registration. The VerusID stays on the blockchain. You can still add it with Link VerusID.';
   } else if (state === 'signed') {
-    message = `If it confirms, the VerusID is created${atRisk.length ? ` and ${atRisk.join(' and ')} is spent` : ''}. Add it with Link VerusID.`;
+    message = `If it confirms, the VerusID is created${atRisk.length ? ` and ${atRisk.join(' and ')} is spent` : ''}. Add it with Link VerusID. After you delete this registration, you cannot check, retry or finish it here. Paid fees do not come back.`;
     children = <>
       <View accessibilityRole="alert" style={[styles.notice, {backgroundColor: theme.colors.dangerBackground}]}>
         <Text style={[theme.typography.labelMd, {color: theme.colors.textPrimary}]}>Delete does not stop the second payment</Text>
