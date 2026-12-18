@@ -9,6 +9,9 @@
   - 2026-03-11: Clarified that the surfaced txid belongs to the identity update transaction .
   - 2026-04-08: Reintroduced a guarded cancel escape hatch after a POST response URI
   fails so users can leave the screen after at least one delivery attempt.
+  - 2026-12-08: Cancel is also available after any completion error and while a
+  signed response waits for manual copy. Every release of a response signed
+  under a delegate's grant rechecks that grant first.
 */
 import React, { useMemo, useState, useEffect, useRef } from 'react';
 import { Platform, SafeAreaView, View, TouchableOpacity, Clipboard } from 'react-native';
@@ -17,28 +20,25 @@ import Button from '../../../components/Button';
 import { CommonActions } from '@react-navigation/native';
 import { useDispatch, useSelector } from 'react-redux';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import base64url from 'base64url';
-import axios from 'axios';
 import { URL } from 'react-native-url-polyfill';
 import AnimatedSuccessCheckmark from '../../../components/AnimatedSuccessCheckmark';
 import AnimatedActivityIndicatorBox from '../../../components/AnimatedActivityIndicatorBox';
 import GradientButton from '../../../components/GradientButton';
 import Colors from '../../../globals/colors';
 import { resetDeeplinkData } from '../../../actions/actionCreators';
-import { openUrl } from '../../../utils/linking';
 import store from '../../../store';
 import {captureSessionScope, sessionScopeIsCurrent} from '../../../actions/actions/updates/sessionRequests';
 import { getAppEncryptionSessionKey } from '../../../utils/deeplink/appEncryptionSession';
 import { CoinDirectory } from '../../../utils/CoinData/CoinDirectory';
 import { signGenericResponse } from '../../../utils/api/channels/vrpc/callCreators';
 import {
+  AuthenticationResponseOrdinalVDXFObject,
   GenericRequest,
   GenericResponse,
-  GENERIC_RESPONSE_DEEPLINK_VDXF_KEY,
   IDENTITY_UPDATE_RESPONSE_VDXF_KEY,
-  ResponseURI,
   VERUS_MOBILE_GENERIC_REQUEST_HANDLER_ID,
 } from 'verus-typescript-primitives';
+import {requestsStorageIdentities} from 'verusid-ts-client';
 import { verifyGenericResponse } from '../../../utils/api/channels/vrpc/requests/verifyGenericResponse';
 import { createAlert, resolveAlert } from '../../../actions/actions/alert/dispatchers/alert';
 import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityIcons';
@@ -46,14 +46,46 @@ import { genericRequestCompleteStyles as styles } from '../../../styles';
 import { markPendingDeeplinkComplete } from '../../../utils/deeplink/pendingDeeplinkStorage';
 import { prepareGenericResponseForSigning } from '../../../utils/deeplink/genericResponse/prepareGenericResponseForSigning';
 import { encryptGenericResponseDetails } from '../../../utils/deeplink/genericResponse/encryptGenericResponseDetails';
+import {deliverGenericResponse, getGenericResponseUri, isPostResponseUri, isRedirectResponseUri} from '../../../utils/deeplink/genericResponse/deliverGenericResponse';
+import {assertAppEncryptionSystem} from '../../../utils/appAuthorization/channelScope';
 import {
-  assertNoPlaintextAppEncryptionResponse,
-  assertSecurePostResponseUri,
-} from '../../../utils/deeplink/genericResponse/responseDeliverySecurity';
+  assertAppEncryptionAuthorization,
+  assertDelegatedResponseRelease,
+  getStorageLoginResponse,
+} from '../../../utils/deeplink/validator/appEncryptionAuthorization';
+import {loadDelegatedResponse} from '../../../utils/appAuthorization/delegatedOperations';
+import {getGenericResponseSigner} from '../../../utils/deeplink/genericResponse/ensureGenericResponseSigner';
+import {assertExperimentalGenericRequestAllowed} from '../../../utils/deeplink/experimentalDeeplinks';
+import {assertNoPlaintextAppEncryptionResponse} from '../../../utils/deeplink/genericResponse/responseDeliverySecurity';
 import {
   performAfterAuthenticationExpiryCheck,
   signAfterAuthenticationExpiryCheck,
 } from '../../../utils/deeplink/validator/authenticationRequestValidator';
+
+const checkResponseRelease = async (request, user, restored, context, storageDigest) => {
+  if (requestsStorageIdentities(request)) {
+    // The list may change while encrypting, signing, or waiting for the user to copy the reply.
+    const current = await getStorageLoginResponse(request, user, context);
+    if (!current.toSha256().equals(storageDigest)) {
+      throw new Error('The authorized storage identities changed. Reopen the sign-in request.');
+    }
+  } else if (request.hasAppOrDelegatorID()) {
+    // Signing under a delegate's grant saves the response before returning it,
+    // whatever the request's detail types. A saved response therefore marks a
+    // delegated operation: recheck its grant and the request's signers before
+    // every release, including re-delivery after the request has expired.
+    if (restored || await loadDelegatedResponse(request, user, context)) {
+      await assertDelegatedResponseRelease(request, user, context);
+    } else if (assertAppEncryptionSystem(request, user)) {
+      // Wallet-controlled requests also support encryption, but have no saved
+      // delegated operation.
+      await assertAppEncryptionAuthorization(request, user, context);
+    }
+  }
+
+  context.assertActive();
+  assertExperimentalGenericRequestAllowed(request, store.getState());
+};
 
 const GenericRequestComplete = props => {
   const { requestBufferString, responseBufferString, appEncryptionSessionKey } = props.route.params;
@@ -68,7 +100,10 @@ const GenericRequestComplete = props => {
   const dispatch = useDispatch();
   const [loading, setLoading] = useState(false);
   const [postFailed, setPostFailed] = useState(false);
+  const [failed, setFailed] = useState(false);
   const [txidCopied, setTxidCopied] = useState(false);
+  const [manualResponse, setManualResponse] = useState(null);
+  const [responseCopied, setResponseCopied] = useState(false);
   const txidCopyTimeoutRef = useRef(null);
   const mounted = useRef(true);
   const pending = useRef(null);
@@ -91,11 +126,14 @@ const GenericRequestComplete = props => {
     pending.current = null;
     setLoading(false);
     setPostFailed(false);
+    setFailed(false);
+    setManualResponse(null);
+    setResponseCopied(false);
     return () => { mounted.current = false; };
   }, [source]);
 
-  const completeRequest = () => {
-    if (!isCurrent()) return;
+  const completeRequest = (leaveStale = false) => {
+    if (!isCurrent() && !leaveStale) return;
     const resetAction = CommonActions.reset({
       index: 0,
       routes: [{name: signedIn ? 'SignedInStack' : 'SignedOutStack'}],
@@ -118,83 +156,16 @@ const GenericRequestComplete = props => {
     }
   };
 
-  const isPostUri = (uri) => {
-    if (uri == null || uri.type == null) return false;
-    if (uri.type.eq) return uri.type.eq(ResponseURI.TYPE_POST);
-    return Number(uri.type) === ResponseURI.TYPE_POST.toNumber();
-  };
-
-  const isRedirectUri = (uri) => {
-    if (uri == null || uri.type == null) return false;
-    if (uri.type.eq) return uri.type.eq(ResponseURI.TYPE_REDIRECT);
-    return Number(uri.type) === ResponseURI.TYPE_REDIRECT.toNumber();
-  };
-
-  const getResponseUri = (responseUris) => {
-    if (responseUris == null || responseUris.length === 0) return null;
-
-    const postUri = responseUris.find(uri => isPostUri(uri));
-    if (postUri) return postUri;
-
-    const redirectUri = responseUris.find(uri => isRedirectUri(uri));
-    return redirectUri || null;
-  };
-
-  const handleResponseUri = async (request, response) => {
-    if (!request) return;
-
-    const responseUris = request.responseURIs || [];
-    const responseUri = getResponseUri(responseUris);
-
-    if (responseUri == null) return;
-
-    assertNoPlaintextAppEncryptionResponse(response);
-
-    if (isPostUri(responseUri)) {
-      const responseBuffer = response.toBuffer();
-      const secureResponseUri = assertSecurePostResponseUri(
-        responseUri.getUriString(),
-      );
-
-      try {
-        await axios.post(
-          secureResponseUri,
-          responseBuffer,
-          { headers: { 'Content-Type': 'application/octet-stream' } }
-        );
-      } catch (error) {
-        const status = error?.response?.status;
-        const statusSuffix = status != null ? ` (HTTP ${status})` : '';
-        const postError = new Error(
-          `Failed to send the response to the requester${statusSuffix}.`
-        );
-
-        postError.isResponsePostError = true;
-        postError.cause = error;
-        throw postError;
-      }
-    } else if (isRedirectUri(responseUri)) {
-      const url = new URL(responseUri.getUriString());
-      url.searchParams.set(
-        GENERIC_RESPONSE_DEEPLINK_VDXF_KEY.vdxfid,
-        base64url(response.toBuffer())
-      );
-
-      openUrl(url.toString());
-    }
-  };
-
   const responseNotice = useMemo(() => {
     if (!requestBufferString || !responseBufferString) return null;
 
     try {
       const request = new GenericRequest();
       request.fromBuffer(Buffer.from(requestBufferString, 'hex'), 0);
-
-      const responseUri = getResponseUri(request.responseURIs || []);
+      const responseUri = getGenericResponseUri(request.responseURIs || []);
       if (!responseUri) return null;
 
-      if (isPostUri(responseUri)) {
+      if (isPostResponseUri(responseUri)) {
         const url = new URL(responseUri.getUriString());
         const responseLabel = request.hasEncryptResponseToAddress()
           ? "Your encrypted response"
@@ -202,7 +173,7 @@ const GenericRequestComplete = props => {
         return `${responseLabel} will be sent to ${url.protocol}//${url.host}`;
       }
 
-      if (isRedirectUri(responseUri)) {
+      if (isRedirectResponseUri(responseUri)) {
         const url = new URL(responseUri.getUriString());
         return `You'll be redirected to ${url.protocol}//${url.host} to finish`;
       }
@@ -275,8 +246,15 @@ const GenericRequestComplete = props => {
       { cancelable: true }
     );
 
-    if (shouldCancel) {
-      completeRequest();
+    // Leave exactly as a finished request does. A stale screen that is still
+    // mounted may also leave; the reset action is bound to this request's ID.
+    if (
+      shouldCancel &&
+      mounted.current &&
+      currentSource.current === source &&
+      !pending.current
+    ) {
+      completeRequest(true);
     }
   };
 
@@ -293,7 +271,7 @@ const GenericRequestComplete = props => {
   };
 
   // Recheck ownership after each async step before signing, delivery, or cleanup.
-  const onComplete = async () => {
+  const onComplete = async (copyResponse = false) => {
     if (!isCurrent() || pending.current) return;
     pending.current = source;
     const assertActive = () => {
@@ -303,6 +281,25 @@ const GenericRequestComplete = props => {
     };
     try {
       setLoading(true);
+
+      if (manualResponse) {
+        if (copyResponse) {
+          const {request, user, restored, hex, storageDigest} = manualResponse;
+          await checkResponseRelease(request, user, restored, {
+            sessionScope: source.sessionScope,
+            assertActive,
+          }, storageDigest);
+          assertActive();
+          Clipboard.setString(hex);
+          setResponseCopied(true);
+          setLoading(false);
+          return;
+        }
+        await markSavedPendingRequestComplete();
+        assertActive();
+        completeRequest();
+        return;
+      }
 
       if (!requestBufferString || !responseBufferString) {
         await markSavedPendingRequestComplete();
@@ -315,16 +312,41 @@ const GenericRequestComplete = props => {
       const request = new GenericRequest();
       request.fromBuffer(Buffer.from(requestBufferString, 'hex'), 0);
 
-      const response = new GenericResponse();
-      response.fromBuffer(Buffer.from(responseBufferString, 'hex'), 0);
-
-      await encryptGenericResponseDetails({ request, response });
-      assertActive();
-      prepareGenericResponseForSigning({
-        request,
-        response,
-        handledBy: VERUS_MOBILE_GENERIC_REQUEST_HANDLER_ID,
+      const response = new GenericResponse({
+        details: [],
+        requestDelegateSystemID: request.signature?.systemID.toIAddress(),
       });
+      response.fromBuffer(Buffer.from(responseBufferString, 'hex'), 0);
+      const requestContext = {request, sessionScope: source.sessionScope, assertActive};
+      assertExperimentalGenericRequestAllowed(request, store.getState());
+      const user = getGenericResponseSigner(response);
+      const savedResponse = request.hasAppOrDelegatorID() && user
+        ? await loadDelegatedResponse(request, user, requestContext)
+        : null;
+      assertActive();
+
+      let storageDigest;
+      if (!savedResponse) {
+        if (requestsStorageIdentities(request)) {
+          const detail = response.details[0];
+          if (response.details.length !== 1 || !(detail instanceof AuthenticationResponseOrdinalVDXFObject)) {
+            throw new Error('Expected a basic sign-in response for storage discovery.');
+          }
+
+          // Populate the local response immediately before encryption, keeping the IDs out of navigation state.
+          detail.data = await getStorageLoginResponse(request, user, requestContext);
+          assertActive();
+          storageDigest = detail.data.toSha256();
+        }
+
+        await encryptGenericResponseDetails({ request, response });
+        assertActive();
+        prepareGenericResponseForSigning({
+          request,
+          response,
+          handledBy: VERUS_MOBILE_GENERIC_REQUEST_HANDLER_ID,
+        });
+      }
       if (response.signature == null) {
         await markSavedPendingRequestComplete();
         assertActive();
@@ -337,15 +359,11 @@ const GenericRequestComplete = props => {
       // Canonical system IDs also resolve registered PBaaS signing chains.
       const coinObj = CoinDirectory.getBasicCoinObj(signerSystemID);
 
-      const signedResponse = await signAfterAuthenticationExpiryCheck(
+      const signedResponse = savedResponse || await signAfterAuthenticationExpiryCheck(
         request,
         () => {
           assertActive();
-          return signGenericResponse(coinObj, response, {
-            request,
-            sessionScope: source.sessionScope,
-            assertActive,
-          });
+          return signGenericResponse(coinObj, response, requestContext);
         },
       );
       assertActive();
@@ -356,18 +374,39 @@ const GenericRequestComplete = props => {
         throw new Error('Response failed verification, ensure the identity you selected is still under your control.');
       }
 
-      await performAfterAuthenticationExpiryCheck(
-        request,
-        () => {
-          assertActive();
-          return handleResponseUri(request, signedResponse);
-        },
-      );
+      if (!getGenericResponseUri(request.responseURIs)) {
+        // Some requests intentionally use manual transfer. Keep the final signed
+        // ciphertext available until Done; do not silently discard the result.
+        assertExperimentalGenericRequestAllowed(request, store.getState());
+        assertNoPlaintextAppEncryptionResponse(signedResponse);
+        setManualResponse({
+          request,
+          user,
+          restored: !!savedResponse,
+          storageDigest,
+          hex: signedResponse.toBuffer().toString('hex'),
+        });
+        setLoading(false);
+        return;
+      }
+
+      await checkResponseRelease(request, user, !!savedResponse, requestContext, storageDigest);
+      assertActive();
+      const deliver = () => deliverGenericResponse(request, signedResponse);
+      if (savedResponse) await deliver();
+      else await performAfterAuthenticationExpiryCheck(request, deliver);
       assertActive();
       await markSavedPendingRequestComplete();
       assertActive();
     } catch (e) {
-      if (!isCurrent() || e.code === 'SESSION_CHANGED') return;
+      const stillShown = mounted.current && currentSource.current === source;
+      // Never strand a mounted screen on its spinner; Cancel stays available.
+      if (stillShown) {
+        setLoading(false);
+        setFailed(true);
+      }
+      // A closed, replaced or signed-out request reports nothing further.
+      if (!isCurrent()) return;
       if (e?.isResponsePostError) {
         setPostFailed(true);
       }
@@ -430,7 +469,7 @@ const GenericRequestComplete = props => {
           </View>
         )}
 
-        {responseNotice && (
+        {(responseNotice || manualResponse) && (
           <View style={styles.noticeCard}>
             <MaterialCommunityIcons
               name="information-outline"
@@ -438,14 +477,29 @@ const GenericRequestComplete = props => {
               color="#666"
               style={{ marginRight: 8, marginTop: 1 }}
             />
-            <Text style={styles.noticeText}>{responseNotice}</Text>
+            <Text style={styles.noticeText}>
+              {manualResponse
+                ? 'The app did not provide a response destination. Copy the signed response and return it to the app.'
+                : responseNotice}
+            </Text>
           </View>
         )}
       </View>
 
       {/* Footer actions */}
       <View style={[styles.footer, {paddingBottom: footerBottomPadding}]}>
-        {postFailed && (
+        {manualResponse && (
+          <View style={styles.ctaCol}>
+            <Button
+              mode="outlined"
+              accessibilityLabel="Copy signed response"
+              onPress={() => onComplete(true)}
+            >
+              {responseCopied ? 'Copied' : 'Copy response'}
+            </Button>
+          </View>
+        )}
+        {(postFailed || failed || manualResponse) && (
           <View style={styles.ctaCol}>
             <Button
               mode="outlined"
@@ -460,10 +514,10 @@ const GenericRequestComplete = props => {
         )}
         <View style={styles.ctaCol}>
           <GradientButton
-            onPress={onComplete}
+            onPress={() => onComplete()}
             style={styles.completeButton}
           >
-            Complete
+            {manualResponse ? 'Done' : 'Complete'}
           </GradientButton>
         </View>
       </View>

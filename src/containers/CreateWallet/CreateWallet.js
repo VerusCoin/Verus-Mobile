@@ -48,7 +48,6 @@ export default function CreateWalletStackScreens({ navigation, createProfile }) 
             newSeed={newSeed}
             setNewSeed={setNewSeed}
             onComplete={(useSeedAsZ) => completeSeedSetup(true, useSeedAsZ)}
-            testProfile={testProfile}
           />
         )}
       </CreateWalletStack.Screen>

@@ -5,7 +5,10 @@ import {VerusIdInterface} from 'verusid-ts-client';
 import {BigNumber as BN, CurrencyValueMap, DEST_ID, DEST_PKH, EVALS, Identity, IdentityID,
   IdentityReservationScript, IdentityScript, NameReservation, SmartTransactionScript,
   TokenOutput, TransferDestination, TxDestination, fromBase58Check, nameAndParentAddrToIAddr, toBase58Check} from 'verus-typescript-primitives';
-import {addIdentityAmounts, identityOutputAmounts, readIdentityFunds} from '../../identityManagement/identityFunds';
+import {addIdentityAmounts, assertIdentityFundingSource, identityOutputAmounts, readIdentityFunds} from '../../identityManagement/identityFunds';
+import {clearVerifiedParents} from '../../vrpc/verifiedParentTransaction';
+
+beforeEach(() => clearVerifiedParents());
 
 const SYSTEM = nameAndParentAddrToIAddr('VRSCTEST');
 const SUBJECT = nameAndParentAddrToIAddr('alice', SYSTEM);
@@ -140,7 +143,33 @@ describe('identity currency output accounting', () => {
   });
 });
 
+test.each(['identity', 'identities'])('binds fee inputs to the payer while exempting approved %s definitions', field => {
+  const definition = {txid: 'definition', outputIndex: 0};
+  const source = payment({[SYSTEM]: '123'}, SUBJECT);
+  const built = {
+    fundingApproval: {[field]: field === 'identity' ? definition : [definition]},
+    utxos: [definition, {
+      txid: 'payment',
+      outputIndex: 1,
+      script: source.script.toString('hex'),
+      satoshis: source.value,
+    }],
+  };
+
+  expect(() => assertIdentityFundingSource(built, SYSTEM, SUBJECT)).not.toThrow();
+  expect(() => assertIdentityFundingSource(built, SYSTEM, OTHER)).toThrow(/signing conditions/);
+});
+
 describe('complete identity fund snapshots', () => {
+  test('reads the index again but reuses the parent already verified this session', async () => {
+    const f = fixture([payment({[SYSTEM]: '123'})]);
+    await f.read();
+    const actual = await f.read();
+    expect(stringify(actual.balances)).toEqual({[SYSTEM]: '123'});
+    expect(f.endpoint.getAddressUtxos).toHaveBeenCalledTimes(2);
+    expect(f.endpoint.getRawTransaction).toHaveBeenCalledTimes(1);
+  });
+
   test('includes tagged native and reserve receipts in the verified identity balance', async () => {
     const f = fixture([payment({[SYSTEM]: '123'}, SUBJECT, true), payment({[TOKEN]: '9007199254740993'}, SUBJECT, true)]);
     const actual = await f.read();

@@ -1,7 +1,7 @@
 import BigNumber from "bignumber.js";
 import coinSelect from "coinselect";
 import {Transaction} from "bitgo-utxo-lib";
-import {getUnspentFormatted} from "../../api/channels/electrum/requests/getUnspent";
+import {getUnspentFormatted, verifyUtxos} from "../../api/channels/electrum/requests/getUnspent";
 import {getOneTransaction} from "../../api/channels/electrum/requests/getTransaction";
 import {buildSignedTx} from "../../crypto/buildTx";
 import {
@@ -10,10 +10,12 @@ import {
 } from "../../api/channels/electrum/callCreators";
 import {
   ELECTRUM_BROADCAST_REJECTED_CODE,
+  ELECTRUM_EARLIER_BROADCAST_SENT_CODE,
   ELECTRUM_RECONCILIATION_PROPAGATION_DELAY_MS,
+  ELECTRUM_UNRESOLVED_BROADCAST_SETTLE_MS,
   pushTx,
   reconcileElectrumBroadcast,
-  resetTraditionalSendGuards,
+  resetUnresolvedElectrumBroadcasts,
   sendRawTx,
   txPreflight,
 } from "../../api/channels/electrum/requests/pushTx";
@@ -25,6 +27,7 @@ jest.mock("../../api/channels/electrum/callCreators", () => ({
 
 jest.mock("../../api/channels/electrum/requests/getUnspent", () => ({
   getUnspentFormatted: jest.fn(),
+  verifyUtxos: jest.fn(),
 }));
 
 jest.mock("../../api/channels/electrum/requests/getTransaction", () => ({
@@ -45,6 +48,7 @@ jest.mock("coinselect", () => ({
 }));
 
 jest.mock("bitgo-utxo-lib", () => ({
+  address: {toOutputScript: recipient => Buffer.from(recipient)},
   networks: {
     default: {coin: "default"},
     ltc: {coin: "litecoin"},
@@ -65,6 +69,7 @@ const COIN = {
 };
 const USER = {
   id: "profile",
+  accountHash: "profile",
   keys: {
     LTC: {
       electrum: {
@@ -83,16 +88,30 @@ const VERIFIED_UTXO = {
   verifiedMerkle: true,
   interestSats: 0,
 };
+const REVIEWED_PAYMENT = {
+  fromAddress: USER.keys.LTC.electrum.addresses[0],
+  toAddress: "destination",
+  value: "0.0009",
+  fee: "0.0001",
+};
+
 const NO_RECONCILIATION_DELAY = {propagationDelayMs: 0};
 
 describe("Electrum transaction flow security", () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    resetTraditionalSendGuards();
+    resetUnresolvedElectrumBroadcasts();
+
     getUnspentFormatted.mockResolvedValue({
       utxoList: [VERIFIED_UTXO],
       unshieldedFunds: BigNumber(0),
     });
+    // The listed inputs already carry their verification results.
+    verifyUtxos.mockImplementation(async (coin, utxoList) => ({
+      utxoList,
+      rejected: [],
+      unshieldedFunds: BigNumber(0),
+    }));
     coinSelect.mockImplementation(inputs => ({
       inputs,
       outputs: [{value: 100000}],
@@ -102,31 +121,34 @@ describe("Electrum transaction flow security", () => {
     getOneTransaction.mockRejectedValue(new Error("transaction not found"));
     Transaction.fromHex.mockReturnValue({
       getId: () => TXID,
-      outs: [{value: 90000}],
+      get outs() {
+        const recipient = buildSignedTx.mock.lastCall?.[0] || "destination";
+        return [{value: 90000, script: Buffer.from(recipient)}];
+      },
       byteLength: () => 192,
     });
   });
 
-  it("verifies previous transactions when txid verification is enabled", async () => {
+  it("verifies previous transactions with cross-server checks disabled", async () => {
     const result = await txPreflight(
       COIN,
       USER,
       "destination",
       BigNumber("0.0009"),
       {
+        ...REVIEWED_PAYMENT,
         defaultFee: COIN.fee,
         network: NETWORK,
         verifyMerkle: false,
-        verifyTxid: true,
       },
       true,
     );
 
-    expect(getUnspentFormatted).toHaveBeenCalledWith(
+    expect(verifyUtxos).toHaveBeenCalledWith(
       COIN,
-      USER,
+      [expect.objectContaining({txid: TXID, vout: 0})],
       false,
-      true,
+      undefined,
     );
     expect(coinSelect.mock.calls[0][0][0].value).toBe(100000);
     expect(buildSignedTx.mock.calls[0][4][0]).toEqual(
@@ -139,7 +161,7 @@ describe("Electrum transaction flow security", () => {
     expect(result.result.fee).toBe("0.0001");
   });
 
-  it("uses reported UTXO values when txid verification is disabled", async () => {
+  it("rejects unverified inputs even when no cross-server check is requested", async () => {
     getUnspentFormatted.mockResolvedValue({
       utxoList: [
         {
@@ -152,62 +174,102 @@ describe("Electrum transaction flow security", () => {
       unshieldedFunds: BigNumber(0),
     });
 
-    const result = await txPreflight(
-      COIN,
-      USER,
-      "destination",
-      BigNumber("0.0009"),
-      {
-        defaultFee: COIN.fee,
-        network: NETWORK,
-        verifyMerkle: false,
-        verifyTxid: false,
-      },
+    await expect(txPreflight(
+      COIN, USER, "destination", BigNumber("0.0009"),
+      {...REVIEWED_PAYMENT, defaultFee: COIN.fee, network: NETWORK, verifyMerkle: false},
       true,
-    );
+    )).rejects.toThrow("hash-verified previous transactions");
 
-    expect(getUnspentFormatted).toHaveBeenCalledWith(
-      COIN,
-      USER,
-      false,
-      false,
-    );
-    expect(buildSignedTx.mock.calls[0][4][0]).toEqual(
-      expect.objectContaining({
-        value: 100000,
-        verifiedTxid: false,
-      }),
-    );
-    expect(buildSignedTx.mock.calls[0][4][0].verifiedValueSats).toBeUndefined();
-    expect(result.err).toBe(false);
-    expect(result.result.fee).toBe("0.0001");
+    expect(buildSignedTx).not.toHaveBeenCalled();
   });
 
-  it("rejects a signed transaction whose actual outputs change the planned fee", async () => {
+  it("builds and sends from server-reported inputs at the lowest verification level", async () => {
+    getUnspentFormatted.mockResolvedValue({
+      utxoList: [
+        {
+          ...VERIFIED_UTXO,
+          verifiedTxid: false,
+          verifiedMerkle: false,
+          verifiedValueSats: undefined,
+        },
+      ],
+      unshieldedFunds: BigNumber(0),
+    });
+    postElectrum.mockResolvedValue({msg: "success", result: TXID});
+    const settings = {
+      ...REVIEWED_PAYMENT,
+      defaultFee: COIN.fee,
+      network: NETWORK,
+      verifyMerkle: false,
+      verifyTxid: false,
+    };
+
+    const review = await txPreflight(COIN, USER, "destination", BigNumber("0.0009"), settings, "electrum");
+    expect(review).toMatchObject({err: false, result: {fee: "0.0001", value: "0.0009"}});
+    expect(verifyUtxos).not.toHaveBeenCalled();
+
+    await expect(sendRawTx(
+      COIN, USER, "destination", BigNumber("0.0009"), {...settings, ...review.result}, NO_RECONCILIATION_DELAY,
+    )).resolves.toMatchObject({result: {txid: TXID, utxoCrossChecked: false}});
+    expect(buildSignedTx.mock.calls[0][4][0]).toEqual(expect.objectContaining({value: 100000}));
+  });
+
+  it("only requests signing on final submission, even when the router passes its channel", async () => {
+    const result = await txPreflight(
+      COIN, USER, "destination", BigNumber("0.0009"),
+      {defaultFee: COIN.fee, network: NETWORK}, "electrum",
+    );
+
+    expect(result.result.value).toBe("0.0009");
+    expect(buildSignedTx).not.toHaveBeenCalled();
+  });
+
+  it("preserves the reviewed send-max payment and returns KMD interest as change", async () => {
+    const coin = {...COIN, id: "KMD"};
+    const user = {accountHash: USER.accountHash, keys: {KMD: {electrum: {addresses: ["wallet"]}}}};
+    const settings = {defaultFee: COIN.fee, network: {coin: "kmd"}, verifyMerkle: false};
+
+    getUnspentFormatted.mockResolvedValue({
+      utxoList: [{...VERIFIED_UTXO, interestSats: 5000, verifiedMerkle: false}],
+      unshieldedFunds: BigNumber(0),
+    });
+    const {result: review} = await txPreflight(coin, user, "destination", BigNumber("0.001"), settings);
+    expect(review.value).toBe("0.0009");
+    expect(review.params.change).toBe(5000);
+
     Transaction.fromHex.mockReturnValue({
       getId: () => TXID,
-      outs: [{value: 80000}],
-      byteLength: () => 192,
+      outs: [
+        {value: 90000, script: Buffer.from("destination")},
+        {value: 5000, script: Buffer.from("wallet")},
+      ],
+      byteLength: () => 226,
     });
+    postElectrum.mockResolvedValue({result: TXID});
 
-    await expect(
-      txPreflight(
-        COIN,
-        USER,
-        "destination",
-        BigNumber("0.0009"),
-        {
-          defaultFee: COIN.fee,
-          network: NETWORK,
-          verifyMerkle: false,
-          verifyTxid: true,
-        },
-        true,
-      ),
-    ).rejects.toThrow("does not match the planned fee");
+    const sent = await sendRawTx(
+      coin, user, "destination", BigNumber(review.value), {...settings, ...review}, NO_RECONCILIATION_DELAY,
+    );
+    expect(sent.result).toMatchObject({value: review.value, fee: review.fee, utxoCrossChecked: false});
   });
 
-  it("fails before coin selection when Electrum under-reports an input", async () => {
+  it.each([
+    {fee: "0.00009"},
+    {value: "0.001"},
+    {toAddress: "previous-destination"},
+    {fromAddress: "previous-wallet"},
+  ])("requires a fresh review when the rebuilt payment differs from %j", async changed => {
+    const review = {...REVIEWED_PAYMENT, ...changed, defaultFee: COIN.fee, network: NETWORK};
+
+    await expect(sendRawTx(
+      COIN, USER, "destination", BigNumber(review.value), review, NO_RECONCILIATION_DELAY,
+    )).rejects.toThrow("Review the transaction again");
+
+    expect(buildSignedTx).not.toHaveBeenCalled();
+    expect(postElectrum).not.toHaveBeenCalled();
+  });
+
+  it("fails when Electrum under-reports a selected input", async () => {
     getUnspentFormatted.mockResolvedValue({
       utxoList: [
         {
@@ -226,26 +288,37 @@ describe("Electrum transaction flow security", () => {
         "destination",
         BigNumber("0.0009"),
         {
+          ...REVIEWED_PAYMENT,
           defaultFee: COIN.fee,
           network: NETWORK,
           verifyMerkle: false,
-          verifyTxid: true,
         },
         false,
       ),
     ).rejects.toThrow("does not match the hash-verified previous transaction");
-    expect(coinSelect).not.toHaveBeenCalled();
   });
 
-  it("returns a definite error for an explicit server rejection", async () => {
-    postElectrum.mockResolvedValue({msg: "error", result: "mempool reject"});
+  it("keeps a proxy error without a node rejection code ambiguous", async () => {
+    postElectrum.mockResolvedValue({msg: "error", result: "connection timed out"});
 
-    await expect(pushTx(COIN, "00", NO_RECONCILIATION_DELAY)).resolves.toMatchObject({
-      ambiguous: false,
-      code: ELECTRUM_BROADCAST_REJECTED_CODE,
+    const result = await pushTx(COIN, "00", NO_RECONCILIATION_DELAY);
+
+    expect(result).toMatchObject({
+      ambiguous: true,
+      code: ELECTRUM_AMBIGUOUS_BROADCAST_CODE,
       err: true,
-      result: {message: "mempool reject"},
+      localTxid: TXID,
+      result: {detail: "connection timed out"},
     });
+    expect(result.result.message).toBe(
+      "The broadcast status of this transaction is unknown. It may or may not have been sent." +
+      `\n\nTransaction ID: ${TXID}` +
+      "\n\nCheck your transaction history before sending again." +
+      "\n\nDetails: connection timed out",
+    );
+    // The signed transaction is looked up exactly once.
+    expect(getOneTransaction).toHaveBeenCalledTimes(1);
+    expect(postElectrum).toHaveBeenCalledTimes(1);
   });
 
   it("recognizes a structured RPC rejection as definite", async () => {
@@ -258,6 +331,53 @@ describe("Electrum transaction flow security", () => {
       code: -26,
       err: true,
       result: {message: "txn-mempool-conflict"},
+    });
+  });
+
+  // Captured from a production Electrum proxy for a transaction its node refused.
+  const SERVER_WORDED_REJECTION =
+    "the transaction was rejected by network rules.\n\nTX decode failed\n[00]";
+
+  it.each([
+    ["an error object", {msg: "error", result: {code: 1, message: SERVER_WORDED_REJECTION}}, 1],
+    ["an error string", {msg: "error", result: SERVER_WORDED_REJECTION}, ELECTRUM_BROADCAST_REJECTED_CODE],
+    ["a result string", {msg: "success", result: SERVER_WORDED_REJECTION}, ELECTRUM_BROADCAST_REJECTED_CODE],
+  ])("recognizes a rejection worded by the Electrum server, sent as %s, as definite", async (_form, response, code) => {
+    postElectrum.mockResolvedValue(response);
+
+    await expect(pushTx(COIN, "00", NO_RECONCILIATION_DELAY)).resolves.toMatchObject({
+      ambiguous: false,
+      code,
+      err: true,
+      localTxid: TXID,
+      result: {message: SERVER_WORDED_REJECTION},
+    });
+    // A definite rejection needs no lookup.
+    expect(getOneTransaction).not.toHaveBeenCalled();
+  });
+
+  it("looks up a transaction the Electrum server refuses as already known", async () => {
+    postElectrum.mockResolvedValue({
+      msg: "error",
+      result: {
+        code: 1,
+        message: "the transaction was rejected by network rules.\n\ntransaction already in block chain\n[00]",
+      },
+    });
+    getOneTransaction.mockResolvedValue({result: "00"});
+
+    await expect(pushTx(COIN, "00", NO_RECONCILIATION_DELAY)).resolves.toMatchObject({
+      reconciled: true, result: {txid: TXID},
+    });
+    expect(getOneTransaction).toHaveBeenCalledWith(COIN, TXID);
+  });
+
+  it("reconciles an already-known transaction returned inside a rejection envelope", async () => {
+    postElectrum.mockResolvedValue({result: {code: -26, message: "txn-already-in-mempool"}});
+    getOneTransaction.mockResolvedValue({result: "00"});
+
+    await expect(pushTx(COIN, "00", NO_RECONCILIATION_DELAY)).resolves.toMatchObject({
+      reconciled: true, result: {txid: TXID},
     });
   });
 
@@ -359,7 +479,7 @@ describe("Electrum transaction flow security", () => {
     }
   });
 
-  it("waits 30 seconds for propagation before querying another backend", async () => {
+  it("waits only a few seconds for propagation before the single lookup", async () => {
     let releaseDelay;
     const wait = jest.fn(
       () => new Promise(resolve => {
@@ -380,7 +500,7 @@ describe("Electrum transaction flow security", () => {
     expect(wait).toHaveBeenCalledWith(
       ELECTRUM_RECONCILIATION_PROPAGATION_DELAY_MS,
     );
-    expect(ELECTRUM_RECONCILIATION_PROPAGATION_DELAY_MS).toBe(30000);
+    expect(ELECTRUM_RECONCILIATION_PROPAGATION_DELAY_MS).toBeLessThanOrEqual(5000);
     expect(getOneTransaction).not.toHaveBeenCalled();
 
     releaseDelay();
@@ -421,10 +541,10 @@ describe("Electrum transaction flow security", () => {
         "destination",
         BigNumber("0.0009"),
         {
+          ...REVIEWED_PAYMENT,
           defaultFee: COIN.fee,
           network: NETWORK,
           verifyMerkle: false,
-          verifyTxid: false,
           reconciliationOptions: {
             propagationDelayMs: 0,
             onReconciliationStatus,
@@ -442,10 +562,42 @@ describe("Electrum transaction flow security", () => {
     ]);
   });
 
-  it("preserves ambiguous status and local txid through sendRawTx", async () => {
+  it("reports an unknown broadcast status with the txid when the lookup finds nothing", async () => {
     const error = new Error("connection reset");
     error.ambiguousBroadcast = true;
     postElectrum.mockRejectedValue(error);
+
+    const failure = await sendRawTx(
+      COIN,
+      USER,
+      "destination",
+      BigNumber("0.0009"),
+      {
+        ...REVIEWED_PAYMENT,
+        defaultFee: COIN.fee,
+        network: NETWORK,
+        verifyMerkle: false,
+      },
+      NO_RECONCILIATION_DELAY,
+    ).catch(e => e);
+
+    expect(failure).toMatchObject({
+      ambiguousBroadcast: true,
+      code: ELECTRUM_AMBIGUOUS_BROADCAST_CODE,
+      localTxid: TXID,
+    });
+    expect(failure.message).toContain("broadcast status of this transaction is unknown");
+    expect(failure.message).toContain(`Transaction ID: ${TXID}`);
+    expect(failure.message).toContain("Check your transaction history before sending again.");
+    expect(getOneTransaction).toHaveBeenCalledTimes(1);
+    expect(postElectrum).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats the send as successful when the lookup finds the signed transaction", async () => {
+    const error = new Error("connection reset");
+    error.ambiguousBroadcast = true;
+    postElectrum.mockRejectedValue(error);
+    getOneTransaction.mockResolvedValue({result: "00"});
 
     await expect(
       sendRawTx(
@@ -454,219 +606,155 @@ describe("Electrum transaction flow security", () => {
         "destination",
         BigNumber("0.0009"),
         {
+          ...REVIEWED_PAYMENT,
           defaultFee: COIN.fee,
           network: NETWORK,
           verifyMerkle: false,
-          verifyTxid: false,
         },
         NO_RECONCILIATION_DELAY,
       ),
-    ).rejects.toMatchObject({
-      ambiguousBroadcast: true,
-      code: ELECTRUM_AMBIGUOUS_BROADCAST_CODE,
-      localTxid: TXID,
-    });
-  });
-
-  it("blocks a same-tick duplicate before it can preflight or broadcast", async () => {
-    postElectrum.mockResolvedValue({msg: "success", result: TXID});
-    const params = {
-      defaultFee: COIN.fee,
-      network: NETWORK,
-      verifyMerkle: false,
-      verifyTxid: false,
-    };
-
-    const firstSend = sendRawTx(
-      COIN,
-      USER,
-      "destination",
-      BigNumber("0.0009"),
-      params,
-      NO_RECONCILIATION_DELAY,
-    );
-    const duplicateSend = sendRawTx(
-      COIN,
-      USER,
-      "destination",
-      BigNumber("0.0009"),
-      params,
-      NO_RECONCILIATION_DELAY,
-    );
-
-    await expect(duplicateSend).rejects.toMatchObject({
-      ambiguousBroadcast: true,
-      pendingTraditionalSend: true,
-    });
-    await expect(firstSend).resolves.toMatchObject({
-      result: {txid: TXID},
-    });
-
-    expect(getUnspentFormatted).toHaveBeenCalledTimes(1);
-    expect(buildSignedTx).toHaveBeenCalledTimes(1);
-    expect(postElectrum).toHaveBeenCalledTimes(1);
-
-    await expect(
-      sendRawTx(
-        COIN,
-        USER,
-        "next-destination",
-        BigNumber("0.0009"),
-        params,
-        NO_RECONCILIATION_DELAY,
-      ),
-    ).resolves.toMatchObject({result: {txid: TXID}});
-    expect(postElectrum).toHaveBeenCalledTimes(2);
-  });
-
-  it("retries only the exact signed transaction after an ambiguous broadcast", async () => {
-    const responseLoss = new Error("connection reset");
-    responseLoss.ambiguousBroadcast = true;
-    postElectrum
-      .mockRejectedValueOnce(responseLoss)
-      .mockResolvedValueOnce({msg: "success", result: TXID});
-    const params = {
-      defaultFee: COIN.fee,
-      network: NETWORK,
-      verifyMerkle: false,
-      verifyTxid: false,
-    };
-
-    await expect(
-      sendRawTx(
-        COIN,
-        USER,
-        "destination",
-        BigNumber("0.0009"),
-        params,
-        NO_RECONCILIATION_DELAY,
-      ),
-    ).rejects.toMatchObject({
-      ambiguousBroadcast: true,
-      pendingTraditionalSend: true,
-      localTxid: TXID,
-    });
-
-    await expect(
-      sendRawTx(
-        COIN,
-        USER,
-        "destination",
-        BigNumber("0.0009"),
-        params,
-        NO_RECONCILIATION_DELAY,
-      ),
     ).resolves.toMatchObject({
-      result: {
-        txid: TXID,
-        toAddress: "destination",
-        fromAddress: "LTC-address",
-        fee: "0.0001",
-      },
+      err: false,
+      result: {txid: TXID, toAddress: "destination", value: "0.0009", fee: "0.0001"},
     });
-
-    expect(getUnspentFormatted).toHaveBeenCalledTimes(1);
-    expect(buildSignedTx).toHaveBeenCalledTimes(1);
-    expect(postElectrum).toHaveBeenCalledTimes(2);
-    expect(postElectrum).toHaveBeenNthCalledWith(
-      2,
-      COIN.electrum_endpoints,
-      "pushtx",
-      {rawtx: "00"},
-    );
-  });
-
-  it("blocks a changed intent while an earlier broadcast remains unresolved", async () => {
-    const responseLoss = new Error("connection reset");
-    responseLoss.ambiguousBroadcast = true;
-    postElectrum.mockRejectedValueOnce(responseLoss);
-    const params = {
-      defaultFee: COIN.fee,
-      network: NETWORK,
-      verifyMerkle: false,
-      verifyTxid: false,
-    };
-
-    await expect(
-      sendRawTx(
-        COIN,
-        USER,
-        "destination",
-        BigNumber("0.0009"),
-        params,
-        NO_RECONCILIATION_DELAY,
-      ),
-    ).rejects.toMatchObject({ambiguousBroadcast: true, localTxid: TXID});
-
-    await expect(
-      sendRawTx(
-        COIN,
-        USER,
-        "different-destination",
-        BigNumber("0.0009"),
-        params,
-        NO_RECONCILIATION_DELAY,
-      ),
-    ).rejects.toMatchObject({
-      ambiguousBroadcast: true,
-      pendingTraditionalSend: true,
-      localTxid: TXID,
-    });
-
-    expect(buildSignedTx).toHaveBeenCalledTimes(1);
     expect(postElectrum).toHaveBeenCalledTimes(1);
   });
 
-  it("returns the original transaction and clears the guard when reconciliation succeeds", async () => {
-    const responseLoss = new Error("connection reset");
-    responseLoss.ambiguousBroadcast = true;
-    postElectrum.mockRejectedValueOnce(responseLoss);
-    getOneTransaction
-      .mockRejectedValueOnce(new Error("transaction not found"))
-      .mockResolvedValueOnce({result: "00"});
+  describe("after a send whose broadcast status stayed unknown", () => {
     const params = {
+      ...REVIEWED_PAYMENT,
       defaultFee: COIN.fee,
       network: NETWORK,
       verifyMerkle: false,
-      verifyTxid: false,
+    };
+    const send = (destination, options = NO_RECONCILIATION_DELAY, user = USER) =>
+      sendRawTx(
+        COIN,
+        user,
+        destination,
+        BigNumber("0.0009"),
+        {
+          ...params,
+          toAddress: destination,
+          fromAddress: user.keys.LTC.electrum.addresses[0],
+        },
+        options,
+      );
+    // What a production Electrum proxy answers for a transaction its node does not have.
+    const NOT_ON_NETWORK = {
+      result: {
+        code: 2,
+        message: "daemon error: DaemonError({'code': -5, 'message': 'No information available about transaction'})",
+      },
     };
 
-    await expect(
-      sendRawTx(
-        COIN,
-        USER,
-        "destination",
-        BigNumber("0.0009"),
-        params,
-        NO_RECONCILIATION_DELAY,
-      ),
-    ).rejects.toMatchObject({ambiguousBroadcast: true});
+    beforeEach(async () => {
+      const responseLoss = new Error("connection reset");
+      responseLoss.ambiguousBroadcast = true;
+      postElectrum
+        .mockRejectedValueOnce(responseLoss)
+        .mockResolvedValue({msg: "success", result: TXID});
 
-    await expect(
-      sendRawTx(
-        COIN,
-        USER,
-        "different-destination",
-        BigNumber("0.0009"),
-        params,
-        NO_RECONCILIATION_DELAY,
-      ),
-    ).resolves.toMatchObject({
-      reconciled: true,
-      result: {
-        txid: TXID,
-        toAddress: "destination",
-        fromAddress: "LTC-address",
-        value: "0.0009",
-        fee: "0.0001",
-      },
+      await expect(send("destination")).rejects.toMatchObject({
+        ambiguousBroadcast: true,
+        localTxid: TXID,
+      });
+
+      [getOneTransaction, getUnspentFormatted, buildSignedTx, postElectrum].forEach(
+        mock => mock.mockClear(),
+      );
     });
 
-    expect(buildSignedTx).toHaveBeenCalledTimes(1);
-    expect(postElectrum).toHaveBeenCalledTimes(1);
+    it("stops the next send from that address when the earlier transaction is on the network", async () => {
+      getOneTransaction.mockResolvedValue({result: "00"});
+
+      const failure = await send("different-destination").catch(e => e);
+
+      expect(failure).toMatchObject({
+        code: ELECTRUM_EARLIER_BROADCAST_SENT_CODE,
+        earlierBroadcastSent: true,
+        earlierTxids: [TXID],
+      });
+      expect(failure.message).toContain(`Transaction ID:\n${TXID}`);
+      expect(failure.message).toContain("Nothing new was sent.");
+      expect(getOneTransaction).toHaveBeenCalledWith(COIN, TXID);
+      // Nothing was listed, built, signed or broadcast for the new payment.
+      expect(getUnspentFormatted).not.toHaveBeenCalled();
+      expect(buildSignedTx).not.toHaveBeenCalled();
+      expect(postElectrum).not.toHaveBeenCalled();
+
+      // The earlier payment is accounted for, so a fresh review can be sent.
+      getOneTransaction.mockClear();
+      await expect(send("different-destination")).resolves.toMatchObject({
+        result: {txid: TXID, toAddress: "different-destination"},
+      });
+      expect(getOneTransaction).not.toHaveBeenCalled();
+    });
+
+    it("sends once a server answers without the earlier transaction, and does not ask again", async () => {
+      getOneTransaction.mockResolvedValue(NOT_ON_NETWORK);
+
+      await expect(send("different-destination")).resolves.toMatchObject({
+        result: {txid: TXID, toAddress: "different-destination"},
+      });
+      expect(getOneTransaction).toHaveBeenCalledTimes(1);
+      expect(getOneTransaction).toHaveBeenCalledWith(COIN, TXID);
+      // The lookup comes before anything is built for the new payment.
+      expect(getOneTransaction.mock.invocationCallOrder[0]).toBeLessThan(
+        getUnspentFormatted.mock.invocationCallOrder[0],
+      );
+      expect(buildSignedTx).toHaveBeenCalledTimes(1);
+      expect(postElectrum).toHaveBeenCalledTimes(1);
+
+      getOneTransaction.mockClear();
+      await send("different-destination");
+      expect(getOneTransaction).not.toHaveBeenCalled();
+    });
+
+    it("does not hold a send back when the lookup cannot be completed, and repeats it before the next one", async () => {
+      getOneTransaction.mockRejectedValue(new Error("network unavailable"));
+
+      await expect(send("different-destination")).resolves.toMatchObject({
+        result: {txid: TXID, toAddress: "different-destination"},
+      });
+      expect(getOneTransaction).toHaveBeenCalledTimes(1);
+
+      await send("different-destination");
+      expect(getOneTransaction).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not check sends from another address", async () => {
+      const other = {
+        ...USER,
+        keys: {LTC: {electrum: {addresses: ["other-LTC-address"]}}},
+      };
+
+      await expect(send("destination", NO_RECONCILIATION_DELAY, other)).resolves.toMatchObject({
+        result: {txid: TXID},
+      });
+      expect(getOneTransaction).not.toHaveBeenCalled();
+    });
+
+    it("gives relays the rest of the settle time and reports the check as an earlier transaction", async () => {
+      const wait = jest.fn(() => Promise.resolve());
+      const onReconciliationStatus = jest.fn();
+      getOneTransaction.mockResolvedValue(NOT_ON_NETWORK);
+
+      await send("different-destination", {wait, onReconciliationStatus});
+
+      expect(wait).toHaveBeenCalledTimes(1);
+      expect(wait.mock.calls[0][0]).toBeGreaterThan(0);
+      expect(wait.mock.calls[0][0]).toBeLessThanOrEqual(
+        ELECTRUM_UNRESOLVED_BROADCAST_SETTLE_MS,
+      );
+      expect(onReconciliationStatus.mock.calls.map(([status]) => status)).toEqual([
+        expect.objectContaining({earlier: true, phase: "waiting", txid: TXID}),
+        expect.objectContaining({earlier: true, phase: "checking", txid: TXID}),
+      ]);
+    });
   });
 
-  it("clears the guard after a definitive first-attempt rejection", async () => {
+  it("reports a definite node rejection as the node's error and allows another send", async () => {
     postElectrum
       .mockResolvedValueOnce({
         msg: "error",
@@ -674,10 +762,10 @@ describe("Electrum transaction flow security", () => {
       })
       .mockResolvedValueOnce({msg: "success", result: TXID});
     const params = {
+      ...REVIEWED_PAYMENT,
       defaultFee: COIN.fee,
       network: NETWORK,
       verifyMerkle: false,
-      verifyTxid: false,
     };
 
     await expect(
@@ -692,7 +780,10 @@ describe("Electrum transaction flow security", () => {
     ).rejects.toMatchObject({
       ambiguousBroadcast: false,
       code: -26,
+      message: "mandatory-script-verify-flag-failed",
     });
+    // A definite rejection needs no lookup.
+    expect(getOneTransaction).not.toHaveBeenCalled();
 
     await expect(
       sendRawTx(
@@ -700,109 +791,7 @@ describe("Electrum transaction flow security", () => {
         USER,
         "different-destination",
         BigNumber("0.0009"),
-        params,
-        NO_RECONCILIATION_DELAY,
-      ),
-    ).resolves.toMatchObject({result: {txid: TXID}});
-
-    expect(buildSignedTx).toHaveBeenCalledTimes(2);
-    expect(postElectrum).toHaveBeenCalledTimes(2);
-  });
-
-  it("retains an earlier ambiguous guard when its exact retry is rejected", async () => {
-    const responseLoss = new Error("connection reset");
-    responseLoss.ambiguousBroadcast = true;
-    postElectrum
-      .mockRejectedValueOnce(responseLoss)
-      .mockResolvedValueOnce({
-        msg: "error",
-        error: {code: -27, message: "transaction rejected"},
-      });
-    const params = {
-      defaultFee: COIN.fee,
-      network: NETWORK,
-      verifyMerkle: false,
-      verifyTxid: false,
-    };
-
-    await expect(
-      sendRawTx(
-        COIN,
-        USER,
-        "destination",
-        BigNumber("0.0009"),
-        params,
-        NO_RECONCILIATION_DELAY,
-      ),
-    ).rejects.toMatchObject({ambiguousBroadcast: true, localTxid: TXID});
-
-    await expect(
-      sendRawTx(
-        COIN,
-        USER,
-        "destination",
-        BigNumber("0.0009"),
-        params,
-        NO_RECONCILIATION_DELAY,
-      ),
-    ).rejects.toMatchObject({
-      ambiguousBroadcast: true,
-      pendingTraditionalSend: true,
-      localTxid: TXID,
-    });
-
-    await expect(
-      sendRawTx(
-        COIN,
-        USER,
-        "different-destination",
-        BigNumber("0.0009"),
-        params,
-        NO_RECONCILIATION_DELAY,
-      ),
-    ).rejects.toMatchObject({
-      ambiguousBroadcast: true,
-      pendingTraditionalSend: true,
-      localTxid: TXID,
-    });
-
-    expect(buildSignedTx).toHaveBeenCalledTimes(1);
-    expect(postElectrum).toHaveBeenCalledTimes(2);
-  });
-
-  it("drops an ambiguous guard when the process-local state is reset", async () => {
-    const responseLoss = new Error("connection reset");
-    responseLoss.ambiguousBroadcast = true;
-    postElectrum
-      .mockRejectedValueOnce(responseLoss)
-      .mockResolvedValueOnce({msg: "success", result: TXID});
-    const params = {
-      defaultFee: COIN.fee,
-      network: NETWORK,
-      verifyMerkle: false,
-      verifyTxid: false,
-    };
-
-    await expect(
-      sendRawTx(
-        COIN,
-        USER,
-        "destination",
-        BigNumber("0.0009"),
-        params,
-        NO_RECONCILIATION_DELAY,
-      ),
-    ).rejects.toMatchObject({ambiguousBroadcast: true});
-
-    resetTraditionalSendGuards();
-
-    await expect(
-      sendRawTx(
-        COIN,
-        USER,
-        "different-destination",
-        BigNumber("0.0009"),
-        params,
+        {...params, toAddress: "different-destination"},
         NO_RECONCILIATION_DELAY,
       ),
     ).resolves.toMatchObject({result: {txid: TXID}});

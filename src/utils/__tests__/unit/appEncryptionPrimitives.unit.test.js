@@ -16,7 +16,7 @@ describe('current app encryption payloads', () => {
     const details = new AppEncryptionRequestDetails({
       derivationNumber: new BN(7),
       secondaryDerivationNumber: secondary == null ? undefined : new BN(secondary),
-      derivationID: identity('nested-target'),
+      secondaryDerivationID: identity('nested-target'),
       requestID: identity('correlation'),
     });
     const serialized = details.toBuffer();
@@ -31,7 +31,7 @@ describe('current app encryption payloads', () => {
   });
 
   it('defaults omitted JSON secondary input to zero and serializes it explicitly', () => {
-    const details = new AppEncryptionRequestDetails({ derivationID: identity('nested-target') });
+    const details = new AppEncryptionRequestDetails({ secondaryDerivationID: identity('nested-target') });
     const json = details.toJson();
     delete json.secondaryderivationnumber;
 
@@ -49,7 +49,7 @@ describe('current app encryption payloads', () => {
   });
 
   it('requires the secondary byte in a scoped binary payload', () => {
-    const details = new AppEncryptionRequestDetails({ derivationID: identity('nested-target') });
+    const details = new AppEncryptionRequestDetails({ secondaryDerivationID: identity('nested-target') });
 
     expect(() => new AppEncryptionRequestDetails().fromBuffer(details.toBuffer().slice(0, -1), 0)).toThrow();
   });
@@ -61,7 +61,7 @@ describe('current app encryption payloads', () => {
         appOrDelegatorID: identity('app-scope'),
         details: [new AppEncryptionRequestOrdinalVDXFObject({
           data: new AppEncryptionRequestDetails({
-            derivationID: identity('nested-target'),
+            secondaryDerivationID: identity('nested-target'),
             secondaryDerivationNumber: new BN(9),
           }),
         })],

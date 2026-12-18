@@ -57,7 +57,7 @@ const paymentSourceLabel = review => review.fundingAddress === review.signingAdd
   : identityLabel(review.fundingAddress, {...review.identityNames,
     ...(review.fundingName ? {[review.fundingAddress]: review.fundingName} : {})});
 
-export const RegistrationPage = ({children, error, refreshing = false, onRefresh, footer}) => {
+export const RegistrationPage = ({children, error, refreshing = false, onRefresh, refreshLabel = 'Refresh costs', footer}) => {
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
   const scrollView = useRef(null);
@@ -73,7 +73,7 @@ export const RegistrationPage = ({children, error, refreshing = false, onRefresh
         alwaysBounceVertical={!!onRefresh}
         refreshControl={onRefresh ? <RefreshControl refreshing={refreshing} onRefresh={() => onRefresh(true)}
           tintColor={Colors.primaryColor} colors={[Colors.primaryColor]} /> : undefined}
-        accessibilityActions={onRefresh ? [{name: 'refresh', label: 'Refresh costs'}] : undefined}
+        accessibilityActions={onRefresh ? [{name: 'refresh', label: refreshLabel}] : undefined}
         onAccessibilityAction={onRefresh ? event => { if (event.nativeEvent.actionName === 'refresh') onRefresh(); } : undefined}
         contentContainerStyle={[styles.content, {paddingBottom: footer ? 16 : Math.max(insets.bottom, 16) + 16}]}>
         {!!error && <View style={[styles.notice, styles.error]} accessibilityRole="alert" accessibilityLiveRegion="assertive">
@@ -249,9 +249,11 @@ export const StatusBadge = ({status}) => {
   </View>;
 };
 
-export const RegistrationListItem = ({job, onPress, disabled, busy, onDelete, deleteDisabled, deleting}) => {
+// Deleting is not tied to `disabled`: opening a registration can be unavailable
+// or in progress while its saved record can still be removed.
+export const RegistrationListItem = ({job, onPress, disabled, busy, onDelete, deleteDisabled = disabled, deleting}) => {
   const state = registrationState(job.status);
-  const cannotDelete = !!disabled || !!deleteDisabled || !!deleting;
+  const cannotDelete = !!deleteDisabled || !!deleting;
   return <View style={styles.card}>
     <Pressable accessibilityRole="button" accessibilityLabel={`${job.displayName || job.name}. ${state.title}. ${busy ? 'Opening registration' : state.action}`}
       disabled={disabled || deleting} accessibilityState={{disabled: !!disabled || !!deleting, busy: !!busy}}

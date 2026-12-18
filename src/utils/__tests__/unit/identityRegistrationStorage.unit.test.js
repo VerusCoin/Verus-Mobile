@@ -8,6 +8,9 @@ jest.mock('../../../store', () => ({
   default: {dispatch: mockDispatch, getState: () => mockState},
 }));
 jest.mock('../../asyncStore/serviceStoredDataStorage', () => ({
+  loadServiceStoredData: jest.fn(async () => ({
+    [mockState.authentication.activeAccount.accountHash]: {...mockStoredData},
+  })),
   loadServiceStoredDataForUser: jest.fn(async () => ({...mockStoredData})),
   storeServiceStoredDataForUser: jest.fn(async data => {
     await Promise.resolve();
@@ -52,12 +55,14 @@ const {
   updateRegistrationJob,
   clearRegistrationJobs,
   removeRegistrationJob,
+  deleteRegistrationJob,
   refreshRegistrationJobs,
   publishRegistrationJobs,
   publishRegistrationState,
 } = require('../../../actions/actions/services/dispatchers/verusid/registration');
 const {
   linkVerusId,
+  markVerusIdAsStorage,
   unlinkVerusId,
   setRequestedVerusId,
   deleteProvisionedIds,
@@ -68,7 +73,7 @@ const {SET_IDENTITY_REGISTRATION_JOBS, SET_WATCHED_VERUSIDS, SIGN_OUT_COMPLETE, 
 const {initVerusIdWallet, updateVerusIdWallet} = jest.requireActual('../../../actions/actions/channels/verusid/dispatchers/VerusidWalletReduxManager');
 const {channelStore_verusid} = require('../../../reducers/channelStores/verusid');
 const {requestServiceStoredData} = require('../../auth/authBox');
-const {loadServiceStoredDataForUser, storeServiceStoredDataForUser} = require('../../asyncStore/serviceStoredDataStorage');
+const {loadServiceStoredData, storeServiceStoredDataForUser} = require('../../asyncStore/serviceStoredDataStorage');
 const {registrationNotifications} = require('../../identityRegistration/notifications');
 const {decodeRegistrationJob, encodeRegistrationJob} = require('../../identityRegistration/storage');
 const {makeRegistrationJob, makePreparedRegistration} = require('../../../../debug/fixtures/identityRegistration');
@@ -133,6 +138,109 @@ describe('durable identity registration storage', () => {
       linked_ids: {[chain]: {...existing.linked_ids[chain], [identityAddress]: savedName}},
     });
     expect(require('../../api/channels/verusid/callCreators').getIdentity).not.toHaveBeenCalled();
+  });
+
+  it('classifies storage and unlinks it in one encrypted write while preserving other records', async () => {
+    const initial = {
+      linked_ids: {
+        VRSC: {iStorage: 'Shared@', iUser: 'User@'},
+        VRSCTEST: {iStorage: 'Different network.VRSCTEST@'},
+      },
+      storage_ids: {
+        VRSC: {
+          iOtherStorage: {name: 'Other@', userIdentityIDs: ['iOtherUser']},
+        },
+        VRSCTEST: {
+          iTestStorage: {
+            name: 'Test.VRSCTEST@',
+            userIdentityIDs: ['iTestUser'],
+          },
+        },
+      },
+      pending_ids: {VRSC: {iPending: {createdAt: 1}}},
+      registration_jobs: collection(),
+      authorization_jobs: {preserved: true},
+    };
+    mockStoredData = {
+      [VERUSID_SERVICE_ID]: JSON.stringify(initial),
+      unrelatedService: 'unrelated encrypted data',
+    };
+
+    await markVerusIdAsStorage(
+      'iStorage',
+      'Shared.VRSC@',
+      'VRSC',
+      'iUser',
+      context(),
+    );
+
+    const expected = {
+      ...initial,
+      linked_ids: {...initial.linked_ids, VRSC: {iUser: 'User@'}},
+      storage_ids: {
+        ...initial.storage_ids,
+        VRSC: {
+          ...initial.storage_ids.VRSC,
+          iStorage: {name: 'Shared@', userIdentityIDs: ['iUser']},
+        },
+      },
+    };
+    expect(storeServiceStoredDataForUser).toHaveBeenCalledTimes(1);
+    // There is no intermediate persisted state that is both linked and storage.
+    expect(
+      JSON.parse(
+        storeServiceStoredDataForUser.mock.calls[0][0][VERUSID_SERVICE_ID],
+      ),
+    ).toEqual(expected);
+    expect(data()).toEqual(expected);
+    expect(mockStoredData.unrelatedService).toBe('unrelated encrypted data');
+  });
+
+  it('serializes storage classification, deduplicates users and prevents concurrent relinking', async () => {
+    const requestContext = context();
+    const operations = [
+      markVerusIdAsStorage(
+        'iStorage',
+        'Shared.VRSC@',
+        'VRSC',
+        'iUserOne',
+        requestContext,
+      ),
+      markVerusIdAsStorage(
+        'iStorage',
+        'Shared.VRSC@',
+        'VRSC',
+        'iUserTwo',
+        requestContext,
+      ),
+      markVerusIdAsStorage(
+        'iStorage',
+        'Shared.VRSC@',
+        'VRSC',
+        'iUserOne',
+        requestContext,
+      ),
+      linkVerusId('iOtherUser', 'Other.VRSC@', 'VRSC', requestContext),
+      linkVerusId('iStorage', 'Stale name.VRSC@', 'VRSC', requestContext),
+    ];
+    const results = await Promise.all(operations);
+
+    expect(results[3]).toBe(true);
+    expect(results[4]).toBe(false);
+    expect(data().linked_ids.VRSC).toEqual({iOtherUser: 'Other@'});
+    expect(data().storage_ids.VRSC.iStorage).toEqual({
+      name: 'Shared@',
+      userIdentityIDs: ['iUserOne', 'iUserTwo'],
+    });
+    await expect(
+      linkVerusId('iStorage', 'Shared.VRSC@', 'VRSC', requestContext),
+    ).resolves.toBe(false);
+    expect(data().linked_ids.VRSC).not.toHaveProperty('iStorage');
+    // The same address on another chain is classified separately.
+    await expect(
+      linkVerusId('iStorage', 'Shared.VRSCTEST@', 'VRSCTEST', requestContext),
+    ).resolves.toBe(true);
+    expect(data().linked_ids.VRSCTEST).toEqual({iStorage: 'Shared.VRSCTEST@'});
   });
 
   it('preserves reservations across every shared service writer and explicit provider deletion', async () => {
@@ -203,6 +311,15 @@ describe('durable identity registration storage', () => {
     expect(decodeRegistrationJob.mock.calls.every(([, options]) => options.summaryOnly)).toBe(true);
     expect(mockReconcile).toHaveBeenCalledTimes(2);
     expect(storeServiceStoredDataForUser).not.toHaveBeenCalled();
+  });
+
+  it('reads and publishes an empty registration collection only once during refresh', async () => {
+    await expect(refreshRegistrationJobs(context())).resolves.toEqual({});
+    expect(requestServiceStoredData).toHaveBeenCalledTimes(1);
+    expect(mockDispatch.mock.calls.filter(([action]) =>
+      action.type === SET_IDENTITY_REGISTRATION_JOBS,
+    )).toHaveLength(1);
+    expect(mockReconcile).not.toHaveBeenCalled();
   });
 
   it('expands only the selected job during a protected read or update', async () => {
@@ -505,7 +622,9 @@ describe('durable identity registration storage', () => {
     expect(decodeRegistrationJob).not.toHaveBeenCalled();
     expect(data()).toEqual(remaining);
     expect(mockStoredData.otherService).toBe('unrelated encrypted service data');
-    expect(storeServiceStoredDataForUser).toHaveBeenCalledWith(mockStoredData, 'account-a');
+    expect(storeServiceStoredDataForUser).toHaveBeenCalledWith(
+      mockStoredData, 'account-a', expect.any(Object),
+    );
     expect(lastSummary()).toEqual({
       type: SET_IDENTITY_REGISTRATION_JOBS,
       payload: {registrationJobs: {}},
@@ -588,7 +707,7 @@ describe('durable identity registration storage', () => {
     await saveRegistrationJob(job(), context());
     const original = mockStoredData[VERUSID_SERVICE_ID];
     let finishRead;
-    loadServiceStoredDataForUser.mockReturnValueOnce(new Promise(resolve => {finishRead = resolve;}));
+    loadServiceStoredData.mockReturnValueOnce(new Promise(resolve => {finishRead = resolve;}));
     storeServiceStoredDataForUser.mockClear();
     mockDispatch.mockClear();
     const requestContext = {...context(), signal: {aborted: false}};
@@ -601,7 +720,7 @@ describe('durable identity registration storage', () => {
     } else {
       requestContext.signal.aborted = true;
     }
-    finishRead({...mockStoredData});
+    finishRead({'account-a': {...mockStoredData}});
 
     await expect(clearing).rejects.toMatchObject({code: 'SESSION_CHANGED'});
     expect(storeServiceStoredDataForUser).not.toHaveBeenCalled();
@@ -627,7 +746,9 @@ describe('durable identity registration storage', () => {
     finishWrite();
 
     await expect(clearing).rejects.toMatchObject({code: 'SESSION_CHANGED'});
-    expect(storeServiceStoredDataForUser).toHaveBeenLastCalledWith(mockStoredData, 'account-a');
+    expect(storeServiceStoredDataForUser).toHaveBeenLastCalledWith(
+      mockStoredData, 'account-a', expect.any(Object),
+    );
     expect(mockDispatch).not.toHaveBeenCalled();
   });
 
@@ -691,7 +812,7 @@ describe('durable identity registration storage', () => {
     await saveRegistrationJob(job('job-b'), context());
     expect(lastSummary().payload.registrationJobs['job-a']).toMatchObject({deletionKind: 'draft', commitmentFee: '10000'});
     await Promise.all([
-      removeRegistrationJob(saved.id, saved.revision, context()),
+      deleteRegistrationJob(saved.id, 'draft', context()),
       linkVerusId('iKeep', 'keep@', 'VRSC', context()),
     ]);
     expect(Object.keys(data().registration_jobs.jobs)).toEqual(['job-b']);
@@ -706,7 +827,7 @@ describe('durable identity registration storage', () => {
     expect(registrationNotifications(lastSummary().payload.registrationJobs, 'account-a')).toHaveLength(1);
     expect(lastSummary().payload.registrationJobs['job-a']).toMatchObject({deletionKind: 'commitment', commitmentFee: '10000'});
     mockDispatch.mockClear();
-    await expect(removeRegistrationJob(saved.id, saved.revision, context())).resolves.toEqual({jobId: saved.id});
+    await expect(deleteRegistrationJob(saved.id, 'commitment', context())).resolves.toEqual({jobId: saved.id});
     expect(registrationNotifications(lastSummary().payload.registrationJobs, 'account-a')).toEqual([]);
     expect(data().linked_ids.VRSC).toEqual({iKeep: 'keep@'});
     expect(mockDispatch.mock.calls.some(([action]) => action.type === SET_WATCHED_VERUSIDS)).toBe(false);
@@ -718,12 +839,12 @@ describe('durable identity registration storage', () => {
       registration: {...job().commitment, height: 5, blockHash: 'a'.repeat(64)}}, context());
     await linkVerusId(saved.identityAddress, saved.displayName, 'VRSC', context());
     expect(lastSummary().payload.registrationJobs['job-a'].deletionKind).toBe('completed');
-    await removeRegistrationJob(saved.id, saved.revision, context());
+    await deleteRegistrationJob(saved.id, 'completed', context());
     expect(data().registration_jobs.jobs).toEqual({});
     expect(data().linked_ids.VRSC).toEqual({[saved.identityAddress]: saved.displayName});
   });
 
-  it.each(['registered', 'complete'])('retains a malformed %s receipt without its signed commitment', async status => {
+  it.each(['registered', 'complete'])('deletes a malformed %s receipt that lost its signed commitment', async status => {
     const saved = await saveRegistrationJob({...job(), status,
       registration: {...job().commitment, height: 5, blockHash: 'a'.repeat(64)}}, context());
     const corrupted = data();
@@ -732,27 +853,136 @@ describe('durable identity registration storage', () => {
     delete commitment.signedHex;
     mockStoredData[VERUSID_SERVICE_ID] = JSON.stringify(corrupted);
     await publishRegistrationJobs(context());
-    expect(lastSummary().payload.registrationJobs['job-a'].deletionKind).toBeNull();
-    storeServiceStoredDataForUser.mockClear();
-    await expect(removeRegistrationJob(saved.id, saved.revision, context()))
-      .rejects.toMatchObject({code: 'REGISTRATION_NOT_DELETABLE'});
-    expect(storeServiceStoredDataForUser).not.toHaveBeenCalled();
-    expect(await getRegistrationJob(saved.id, context())).toEqual({
-      ...saved, commitment: {...saved.commitment, signedHex: undefined},
-    });
+    expect(lastSummary().payload.registrationJobs['job-a'].deletionKind).toBe('completed');
+    await expect(deleteRegistrationJob(saved.id, 'completed', context())).resolves.toEqual({jobId: saved.id});
+    expect(data().registration_jobs.jobs).toEqual({});
+    expect(lastSummary().payload.registrationJobs).toEqual({});
   });
 
-  it.each(['current', 'historical'])('refuses to delete an unconfirmed %s signed registration', async source => {
+  it.each(['current', 'historical'])('deletes an unconfirmed %s signed registration once its own warning is accepted', async source => {
     const signedRegistration = job().commitment;
     const saved = await saveRegistrationJob({...job(), status: 'registration_prepared',
       registration: source === 'current' ? signedRegistration : {prepared: makePreparedRegistration()},
       previousRegistrations: source === 'historical' ? [signedRegistration] : [],
     }, context());
+    expect(lastSummary().payload.registrationJobs['job-a'].deletionKind).toBe('registration');
     storeServiceStoredDataForUser.mockClear();
-    await expect(removeRegistrationJob(saved.id, saved.revision, context()))
-      .rejects.toMatchObject({code: 'REGISTRATION_NOT_DELETABLE'});
+
+    // The warnings for a draft or a commitment do not describe a signed payment.
+    for (const kind of ['draft', 'commitment', 'completed', undefined, 'unknown']) {
+      await expect(deleteRegistrationJob(saved.id, kind, context()))
+        .rejects.toMatchObject({code: 'REGISTRATION_CHANGED'});
+    }
     expect(storeServiceStoredDataForUser).not.toHaveBeenCalled();
     expect(await getRegistrationJob(saved.id, context())).toEqual(saved);
+
+    await expect(deleteRegistrationJob(saved.id, 'registration', context())).resolves.toEqual({jobId: saved.id});
+    expect(data().registration_jobs.jobs).toEqual({});
+    expect(lastSummary().payload.registrationJobs).toEqual({});
+    expect(mockReconcile).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'commitment_prepared', 'commitment_signed', 'commitment_broadcast', 'commitment_broadcast_unknown',
+    'commitment_confirmed', 'commitment_expired', 'commitment_spent',
+    'registration_prepared', 'registration_signed', 'registration_broadcast', 'registration_broadcast_unknown',
+    'registration_expired', 'registered', 'complete', 'a_status_from_another_version',
+  ])('lets the owner delete a registration saved in state %s', async status => {
+    for (const registration of [undefined, {prepared: makePreparedRegistration()}, job().commitment]) {
+      const saved = await saveRegistrationJob({...job(), status, registration,
+        lastError: 'The registration transaction expired before confirmation.'}, context());
+      const kind = lastSummary().payload.registrationJobs[saved.id].deletionKind;
+
+      expect(['draft', 'commitment', 'registration', 'completed']).toContain(kind);
+      await expect(deleteRegistrationJob(saved.id, kind, context())).resolves.toEqual({jobId: saved.id});
+      expect(data().registration_jobs.jobs).toEqual({});
+      expect(lastSummary().payload.registrationJobs).toEqual({});
+    }
+    expect(mockReconcile).not.toHaveBeenCalled();
+  });
+
+  it('accepts a warning for a larger loss than the record now carries', async () => {
+    const saved = await saveRegistrationJob({...job(), registration: undefined}, context());
+    expect(lastSummary().payload.registrationJobs['job-a'].deletionKind).toBe('commitment');
+    await expect(deleteRegistrationJob(saved.id, 'registration', context())).resolves.toEqual({jobId: saved.id});
+    expect(data().registration_jobs.jobs).toEqual({});
+  });
+
+  it('asks for a new confirmation when a commitment was signed after the draft warning was shown', async () => {
+    const draft = await saveRegistrationJob({...job(), status: 'commitment_prepared', registration: undefined,
+      commitment: {prepared: makePreparedRegistration()}}, context());
+    await updateRegistrationJob(draft.id, {status: 'commitment_signed', commitment: job().commitment}, context());
+    // Even a list that missed that update learns which warning to show next.
+    mockDispatch.mockClear();
+    await expect(deleteRegistrationJob(draft.id, 'draft', context()))
+      .rejects.toMatchObject({code: 'REGISTRATION_CHANGED'});
+    expect((await getRegistrationJob(draft.id, context())).status).toBe('commitment_signed');
+    expect(lastSummary().payload.registrationJobs[draft.id].deletionKind).toBe('commitment');
+    await deleteRegistrationJob(draft.id, 'commitment', context());
+    expect(data().registration_jobs.jobs).toEqual({});
+  });
+
+  it('deletes a registration whose receipt can no longer be opened', async () => {
+    const saved = await saveRegistrationJob({...job(), status: 'registration_signed',
+      registration: job().commitment}, context());
+    await saveRegistrationJob(job('job-b'), context());
+    const damaged = data();
+    // Only the full receipt reads its signature history; the list summary does not.
+    damaged.registration_jobs.jobs[saved.id].registration.previousPartials = {};
+    mockStoredData[VERUSID_SERVICE_ID] = JSON.stringify(damaged);
+
+    await expect(getRegistrationJob(saved.id, context())).rejects.toThrow();
+    await expect(removeRegistrationJob(saved.id, saved.revision, context())).rejects.toThrow();
+    await publishRegistrationJobs(context());
+    expect(lastSummary().payload.registrationJobs[saved.id].deletionKind).toBe('registration');
+
+    await expect(deleteRegistrationJob(saved.id, 'registration', context())).resolves.toEqual({jobId: saved.id});
+    expect(Object.keys(data().registration_jobs.jobs)).toEqual(['job-b']);
+    expect(Object.keys(lastSummary().payload.registrationJobs)).toEqual(['job-b']);
+  });
+
+  it('treats deleting a registration that is already gone as done and clears its stale list entry', async () => {
+    await saveRegistrationJob(job('job-b'), context());
+    storeServiceStoredDataForUser.mockClear();
+    mockDispatch.mockClear();
+
+    await expect(deleteRegistrationJob('job-a', 'draft', context())).resolves.toEqual({jobId: 'job-a'});
+    expect(storeServiceStoredDataForUser).not.toHaveBeenCalled();
+    expect(Object.keys(lastSummary().payload.registrationJobs)).toEqual(['job-b']);
+
+    mockStoredData = {[VERUSID_SERVICE_ID]: JSON.stringify({linked_ids: {}, pending_ids: {}})};
+    await expect(deleteRegistrationJob('job-a', 'draft', context())).resolves.toEqual({jobId: 'job-a'});
+    expect(storeServiceStoredDataForUser).not.toHaveBeenCalled();
+    expect(lastSummary().payload.registrationJobs).toEqual({});
+  });
+
+  it('deletes while the registration is being checked, and the check cannot restore it', async () => {
+    const saved = await saveRegistrationJob({...job(), registration: undefined}, context());
+    let finishCheck;
+    mockReconcile.mockImplementationOnce(() => new Promise(resolve => {finishCheck = resolve;}));
+    const refreshing = refreshRegistrationJobs(context());
+    await new Promise(resolve => setImmediate(resolve));
+    expect(mockReconcile).toHaveBeenCalledTimes(1);
+
+    await expect(deleteRegistrationJob(saved.id, 'commitment', context())).resolves.toEqual({jobId: saved.id});
+    expect(data().registration_jobs.jobs).toEqual({});
+
+    // A result that arrives afterwards updates the record only if it still exists.
+    await expect(updateRegistrationJob(saved.id, {status: 'commitment_confirmed'}, context()))
+      .rejects.toThrow('Identity registration was not found in this wallet.');
+    finishCheck();
+    await refreshing;
+    expect(data().registration_jobs.jobs).toEqual({});
+    expect(lastSummary().payload.registrationJobs).toEqual({});
+  });
+
+  it('removes the exact revision a caller verified, such as a linked registration', async () => {
+    const saved = await saveRegistrationJob({...job(), status: 'registered',
+      registration: {...job().commitment, height: 5, blockHash: 'a'.repeat(64)}}, context());
+    await expect(removeRegistrationJob(saved.id, saved.revision, context())).resolves.toEqual({jobId: saved.id});
+    expect(data().registration_jobs.jobs).toEqual({});
+    await expect(removeRegistrationJob(saved.id, saved.revision, context()))
+      .rejects.toThrow('Identity registration was not found in this wallet.');
   });
 
   it('rechecks the exact revision inside the queued deletion', async () => {
@@ -763,21 +993,35 @@ describe('durable identity registration storage', () => {
     expect((await getRegistrationJob(saved.id, context())).status).toBe('commitment_confirmed');
   });
 
-  it('abandons deletion when the account changes during the protected storage read', async () => {
+  it.each([
+    ['a verified revision', saved => removeRegistrationJob(saved.id, saved.revision, context())],
+    ['the owner', saved => deleteRegistrationJob(saved.id, 'commitment', context())],
+  ])('abandons deletion by %s when the account changes during the protected storage read', async (_caller, remove) => {
     const saved = await saveRegistrationJob({...job(), registration: undefined}, context());
     let finishRead;
-    loadServiceStoredDataForUser.mockReturnValueOnce(new Promise(resolve => {finishRead = resolve;}));
+    loadServiceStoredData.mockReturnValueOnce(new Promise(resolve => {finishRead = resolve;}));
     storeServiceStoredDataForUser.mockClear();
     mockDispatch.mockClear();
-    const deleting = removeRegistrationJob(saved.id, saved.revision, context());
+    const deleting = remove(saved);
     await new Promise(resolve => setImmediate(resolve));
     mockState.authentication.activeAccount = {accountHash: 'account-b'};
     mockState.authentication.sessionEpoch++;
-    finishRead({...mockStoredData});
+    finishRead({'account-a': {...mockStoredData}});
     await expect(deleting).rejects.toMatchObject({code: 'SESSION_CHANGED'});
     expect(storeServiceStoredDataForUser).not.toHaveBeenCalled();
     expect(mockDispatch).not.toHaveBeenCalled();
     expect(storedJob(saved.id)).toEqual(saved);
+  });
+
+  it('never deletes a registration saved by another account', async () => {
+    await saveRegistrationJob({...job(), registration: undefined}, context());
+    mockState.authentication.activeAccount = {accountHash: 'account-b'};
+    mockState.authentication.sessionEpoch++;
+    storeServiceStoredDataForUser.mockClear();
+    await expect(deleteRegistrationJob('job-a', 'registration', context()))
+      .rejects.toThrow('Identity registration belongs to another account.');
+    expect(storeServiceStoredDataForUser).not.toHaveBeenCalled();
+    expect(Object.keys(data().registration_jobs.jobs)).toEqual(['job-a']);
   });
 
   it('drops a protected read completed after the user switches accounts', async () => {

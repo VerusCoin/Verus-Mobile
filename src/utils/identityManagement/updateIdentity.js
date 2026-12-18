@@ -33,6 +33,7 @@ import {
   buildModifiedIdentity,
   buildTransferredIdentity,
   getIdentityEditFields,
+  identityUpdateFeeFactor,
   validatePrivateAddress,
 } from './identityDefinition';
 import {
@@ -336,20 +337,6 @@ const assertSnapshotCurrent = async (coin, snapshot, context) => {
   ) {
     throw fail('REVIEW_CHANGED', `${snapshot.name} changed on the network. Review the updated details before continuing.`);
   }
-};
-
-const feeCap = identity => {
-  // Mirrors GetIdentityFeeFactor in VerusCoin: ordinary updates cost .0001;
-  // additional primary/private addresses and retained content-map entries cost
-  // another .0001 each, plus each 128 bytes of nonempty content-multimap data.
-  // Large valid definitions must not hit a small fixed cap.
-  const contentFactor = identity.contentMultiMap.kvContent.size
-    ? Math.ceil((identity.contentMultiMap.getByteLength() - 1) / 128)
-    : 0;
-  const factor = contentFactor + identity.contentMap.size + Math.max(0, identity.primaryAddresses.length - 1) +
-    Math.max(0, (identity.privateAddresses || []).length - 1);
-
-  return new BigNumber(Math.max(10, factor)).times('0.0001').toNumber();
 };
 
 const fundSnapshot = (coin, subject, context) => readIdentityFunds({
@@ -678,7 +665,10 @@ export const prepareIdentityUpdate = async (model, options, requestContext) => {
 
   // Returning funds adds an explicit output and may carry a large reserve map.
   // Leave bounded headroom over the identity's own size/address fee factor.
-  const maxFee = new BigNumber(feeCap(updated)).plus(returningFunds ? '0.0005' : 0).toNumber();
+  const maxFee = new BigNumber(Math.max(10, identityUpdateFeeFactor(updated)))
+    .times('0.0001')
+    .plus(returningFunds ? '0.0005' : 0)
+    .toNumber();
   const built = returningFunds
     ? await buildWithFundsReturned({
       coin,

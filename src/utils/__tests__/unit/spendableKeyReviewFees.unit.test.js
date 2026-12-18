@@ -38,3 +38,20 @@ test('dismissal also cancels approval', async () => {
   Alert.alert.mock.calls[0][3].onDismiss();
   await expect(pending).resolves.toBe(false);
 });
+
+test('names what the claim leaves on the key before asking for approval', async () => {
+  const pending = confirmVerifiedClaimFees(
+    {...plan(), unclaimable: [{systemId: 'native', currencyId: 'native', satoshis: '5000', amount: '0.00005'}]},
+    currency => currency === 'native' ? 'VRSCTEST' : 'Reserve',
+  );
+  const [, message, buttons] = Alert.alert.mock.calls[0];
+  expect(message).toContain('Not included in this claim:\n\n0.00005 VRSCTEST');
+  expect(message).toContain('They stay on the key.');
+  expect(message.indexOf('Not included')).toBeLessThan(message.indexOf('Continue with this claim?'));
+  buttons[1].onPress();
+  await expect(pending).resolves.toBe(true);
+});
+test('says nothing about leftovers when the whole key is claimed', () => {
+  confirmVerifiedClaimFees({...plan(), unclaimable: []});
+  expect(Alert.alert.mock.calls[0][1]).not.toContain('Not included');
+});
