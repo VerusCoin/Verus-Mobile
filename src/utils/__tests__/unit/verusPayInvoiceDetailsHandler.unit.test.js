@@ -58,9 +58,11 @@ describe('VerusPay invoice signer context', () => {
 
 it.each([false, true])('preserves generic invoice display and resolves envelope attribution only when signed (%s)', async signed => {
   const details = invoiceDetails();
+  const detail = new VerusPayInvoiceDetailsOrdinalVDXFObject({data: details});
   const request = {
     isSigned: () => signed,
-    getDetails: () => new VerusPayInvoiceDetailsOrdinalVDXFObject({data: details}),
+    details: [detail],
+    getDetails: () => detail,
   };
   const {displayProps} = await handleVerusPayInvoiceDetailsVDXFObject(request, null, 0);
 
@@ -80,6 +82,14 @@ it.each([false, true])('preserves generic invoice display and resolves envelope 
     expect(displayProps.isSigned).toBeFalsy();
     expect(displayProps.appOrDelegatorID).toBeUndefined();
   }
+});
+
+it('numbers only the invoices of a request with other details', async () => {
+  const details = [{}, ...Array.from({length: 3}, () => new VerusPayInvoiceDetailsOrdinalVDXFObject({data: invoiceDetails()}))];
+  const request = {isSigned: () => false, details, getDetails: index => details[index]};
+  const {displayProps} = await handleVerusPayInvoiceDetailsVDXFObject(request, null, 2);
+
+  expect(displayProps).toMatchObject({invoiceNumber: 2, invoiceCount: 3});
 });
 
 it('keeps the standalone invoice signature context independent of generic app attribution', async () => {
