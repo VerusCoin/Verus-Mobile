@@ -6,7 +6,7 @@ import { Transaction, networks, smarttxs } from "@bitgo/utxo-lib";
 import { calculateCurrencyTransferFee } from "./calculateCurrencyTransferFee";
 import { getInfo } from "./getInfo";
 import { fundRawTransaction } from "./fundRawTransaction";
-import { getSpendableUtxos, getUsedUtxos, getSignedFundingUtxos } from "./getAddressUtxos";
+import { getSpendableUtxos, getUsedUtxos, getSignedFundingUtxos, getPendingChangeUtxos } from "./getAddressUtxos";
 import { getCurrency, getIdentity } from "../../verusid/callCreators";
 import { getSystemNameFromSystemId } from "../../../../CoinData/CoinData";
 import { estimateConversion } from "./estimateConversion";
@@ -518,12 +518,12 @@ export const preflightCurrencyTransfer = async (coinObj, channelId, activeUser, 
     // Budget only fees present in the approved transfer. Plain payments have none.
     const plannedOutput = Transaction.fromHex(unfundedTxHex, networks.verus).outs[0];
     const transferFees = smarttxs.unpackOutput(plannedOutput, systemId, false, true).fees;
-    const utxoList = await getSpendableUtxos(systemId, [currency, _feecurrency], [source]);
+    let utxoList = await getSpendableUtxos(systemId, [currency, _feecurrency], [source]);
 
-    const fundRes = await fundRawTransaction(
+    const fundFromUtxos = utxos => fundRawTransaction(
       systemId,
       unfundedTxHex,
-      utxoList.map(utxo => {
+      utxos.map(utxo => {
         return {
           voutnum: utxo.outputIndex,
           txid: utxo.txid,
@@ -532,6 +532,29 @@ export const preflightCurrencyTransfer = async (coinObj, channelId, activeUser, 
       source,
       parentTransactionFee,
     );
+
+    let fundRes = await fundFromUtxos(utxoList);
+
+    if (fundRes.error?.message?.includes('Insufficient funds')) {
+      // An earlier payment may hold these funds until it confirms. Its change
+      // is only used when confirmed funds cannot cover the payment. A network
+      // or verification failure is reported as it is.
+      const pendingChange = await getPendingChangeUtxos(systemId, source);
+
+      if (pendingChange.length > 0) {
+        const pendingUtxoList = [...utxoList, ...pendingChange];
+        const pendingRes = await fundFromUtxos(pendingUtxoList);
+
+        if (!pendingRes.error) {
+          utxoList = pendingUtxoList;
+          fundRes = pendingRes;
+        } else if (!/Insufficient funds|Invalid or spent UTXO/.test(pendingRes.error.message ?? '')) {
+          // The RPC client returns a network failure rather than throwing it.
+          // Any other funding failure reports that confirmed funds are insufficient.
+          fundRes = pendingRes;
+        }
+      }
+    }
 
     if (fundRes.error) throw new Error(fundRes.error.message);
 
