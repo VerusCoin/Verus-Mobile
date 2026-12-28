@@ -16,6 +16,8 @@ import NumberPadModal from "../../../components/NumberPadModal/NumberPadModal"
 import ListSelectionModal from "../../../components/ListSelectionModal/ListSelectionModal";
 import AnimatedActivityIndicatorBox from "../../../components/AnimatedActivityIndicatorBox";
 import { coinsList } from "../../../utils/CoinData/CoinsList";
+import SolanaUsdcQuote from './SolanaUsdcQuote';
+import {canReceiveEthereumUsdc} from '../../../utils/solanaUsdcQuote';
 
 export const RenderReceiveCoin = function() {
   const _price = this.getPrice();
@@ -293,6 +295,9 @@ export const RenderReceiveCoin = function() {
             {'Generate invoice'}
           </Button>
         </View>
+        {canReceiveEthereumUsdc(props.activeCoin, selectedCoin, props.subWallet, addresses) && (
+          <SolanaUsdcQuote key={addresses[0]} />
+        )}
       </ScrollView>
     </View>
   );
