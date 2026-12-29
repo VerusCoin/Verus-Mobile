@@ -1,5 +1,6 @@
 import {
-  bnbReviewUrl, canReceiveEthereumUsdc, getUsdcQuote, receiveShortfall, reviewUrl, usdcUnits,
+  bnbReviewUrl, canReceiveEthereumStablecoin, getUsdcQuote, receiveShortfall, reviewUrl, usdcUnits,
+  usdtReviewUrl,
 } from '../../solanaUsdcQuote';
 
 const contract = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
@@ -14,18 +15,18 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-test('only the main Ethereum USDC receive address is eligible', () => {
-  expect(canReceiveEthereumUsdc(coin, coin, wallet, addresses)).toBe(true);
+test('requires the main Ethereum USDC receive address for USDC', () => {
+  expect(canReceiveEthereumStablecoin(coin, coin, wallet, addresses)).toBe(true);
   for (const change of [
     {id: 'USDCWYRE'}, {system_id: 'VRSC'}, {currency_id: addresses[0]},
     {proto: 'vrsc'}, {testnet: true}, {decimals: 18},
   ]) {
-    expect(canReceiveEthereumUsdc({...coin, ...change}, coin, wallet, addresses)).toBe(false);
-    expect(canReceiveEthereumUsdc(coin, {...coin, ...change}, wallet, addresses)).toBe(false);
+    expect(canReceiveEthereumStablecoin({...coin, ...change}, coin, wallet, addresses)).toBe(false);
+    expect(canReceiveEthereumStablecoin(coin, {...coin, ...change}, wallet, addresses)).toBe(false);
   }
-  expect(canReceiveEthereumUsdc(coin, coin, {...wallet, channel: 'vrpc'}, addresses)).toBe(false);
+  expect(canReceiveEthereumStablecoin(coin, coin, {...wallet, channel: 'vrpc'}, addresses)).toBe(false);
   for (const invalid of [[], [null], ['0x' + '0'.repeat(40)], ['name.eth'], addresses.concat(addresses)]) {
-    expect(canReceiveEthereumUsdc(coin, coin, wallet, invalid)).toBe(false);
+    expect(canReceiveEthereumStablecoin(coin, coin, wallet, invalid)).toBe(false);
   }
 });
 
@@ -170,5 +171,54 @@ test.each([
 test('rejects other sources before sending any request', async () => {
   mockQuote();
   await expect(getUsdcQuote('100000000', undefined, 'other')).rejects.toThrow();
+  expect(global.fetch).not.toHaveBeenCalled();
+});
+
+const usdt = {
+  chainId: 'evm:1', address: '0xdac17f958d2ee523a2206206994597c13d831ec7',
+  symbol: 'USDT', decimals: 6, isVerified: true,
+};
+const usdtPath = '/bridge/solana/usdc/ethereum/usdt/';
+
+test('USDT must be the same mainnet token in the account and receive screen', () => {
+  const token = {...coin, id: 'USDT', currency_id: usdt.address};
+  const allows = (active, selected) => canReceiveEthereumStablecoin(active, selected, wallet, addresses);
+  expect(allows(token, token)).toBe(true);
+  for (const other of [
+    coin, {...token, currency_id: contract}, {...token, id: 'USDTWYRE'},
+    {...token, testnet: true}, {...token, system_id: 'VRSC'}, {...token, decimals: 18},
+  ]) {
+    expect(allows(token, other)).toBe(false);
+    expect(allows(other, token)).toBe(false);
+  }
+});
+
+test('quotes Solana USDC to the fixed Ethereum USDT contract with the fee in USDC', async () => {
+  mockQuote({destination: usdt, reviewUrl: usdtPath});
+  const result = await getUsdcQuote('100000000', undefined, 'solana', 'USDT');
+  expect(result).toMatchObject({estimate: '99.123456', minimum: '99', fee: '0.4'});
+  expect(JSON.parse(global.fetch.mock.calls[0][1].body)).toEqual({
+    amount: '100000000', sourceChain: 'solana:mainnet', destinationChain: 'evm:1',
+    from: mint, to: usdt.address, slippageBps: 50,
+  });
+  expect(usdtReviewUrl).toBe('https://www.bitpont.com/bridge/solana/usdc/ethereum/usdt/#bridgeTicket');
+});
+
+test.each([
+  {destination: {...usdt, address: contract}},
+  {destination: {...usdt, symbol: 'USDC'}},
+  {destination: {...usdt, isVerified: false}},
+  {destination: {...usdt, decimals: 18}},
+  {destination: {...usdt, chainId: 'evm:56'}},
+  {reviewUrl: '/bridge/solana/usdc/ethereum/usdc/'},
+])('rejects a mismatched USDT destination %j', async changes => {
+  mockQuote({destination: usdt, reviewUrl: usdtPath, ...changes});
+  await expect(getUsdcQuote('100000000', undefined, 'solana', 'USDT')).rejects.toThrow();
+});
+
+test('refuses unsupported pairs before contacting the service', async () => {
+  mockQuote();
+  await expect(getUsdcQuote('100000000', undefined, 'bnb', 'USDT')).rejects.toThrow();
+  await expect(getUsdcQuote('100000000', undefined, 'solana', 'USDT.e')).rejects.toThrow();
   expect(global.fetch).not.toHaveBeenCalled();
 });

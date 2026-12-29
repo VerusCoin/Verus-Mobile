@@ -81,7 +81,7 @@ test('only the source goes to Bitpont and the minimum determines coverage', asyn
     await act(async () => review().onPress());
     expect(Linking.openURL.mock.calls).toEqual([[reviewUrl]]);
     expect(getUsdcQuote).toHaveBeenCalledTimes(1);
-    expect(getUsdcQuote).toHaveBeenCalledWith('100000000', expect.anything(), 'solana');
+    expect(getUsdcQuote).toHaveBeenCalledWith('100000000', expect.anything(), 'solana', 'USDC');
     act(() => press('Hide bridge estimate')());
     act(() => press('Bridge USDC to Ethereum')());
     expect(JSON.stringify(view.toJSON())).not.toContain('99,00');
@@ -113,13 +113,45 @@ test('changing networks cancels the previous preview and opens only the new mark
     expect(view.root.findAllByProps({children: 'Review on bitpont.com'})).toHaveLength(0);
     act(() => enter('100'));
     await act(async () => press('Get Bitpont quote')());
-    expect(getUsdcQuote).toHaveBeenLastCalledWith('100000000', expect.anything(), 'bnb');
+    expect(getUsdcQuote).toHaveBeenLastCalledWith('100000000', expect.anything(), 'bnb', 'USDC');
     await act(async () => press('Review on bitpont.com')());
     expect(Linking.openURL.mock.calls).toEqual([
       ['https://www.bitpont.com/bridge/evm-56/usdc/ethereum/usdc/#bridgeTicket'],
     ]);
     act(() => press('Use Solana')());
     expect(view.root.findAllByProps({children: 'Review on bitpont.com'})).toHaveLength(0);
+  } finally {
+    act(() => view.unmount());
+  }
+});
+
+test('USDT receive keeps the source and fee in USDC and checks the target in USDT', async () => {
+  getUsdcQuote.mockClear().mockResolvedValueOnce({
+    estimate: '99', minimum: '98', fee: '0.4', expiresAt: Date.now() + 20000,
+  });
+  Linking.openURL.mockClear();
+  let view;
+  act(() => {view = create(<SolanaUsdcQuote receive="USDT" />);});
+  const button = label => view.root.findByProps({children: label}).props;
+  const enter = (label, value) => view.root.findByProps({label}).props.onChangeText(value);
+  try {
+    act(() => button('Receive USDT from Solana USDC').onPress());
+    expect(view.root.findAllByProps({children: 'Use BNB Smart Chain'})).toHaveLength(0);
+    act(() => enter('USDC to send on Solana', '100'));
+    await act(async () => button('Get Bitpont quote').onPress());
+    expect(getUsdcQuote).toHaveBeenCalledWith('100000000', expect.anything(), 'solana', 'USDT');
+    const text = view.root.findAllByType('Text').map(t => t.children.join('')).join(' ');
+    expect(text).toContain('99 USDT (minimum 98 USDT)');
+    expect(text).toContain('0.4 USDC for Bitpont');
+    act(() => button('Check a receive target').onPress());
+    act(() => enter('USDT needed on Ethereum', '98.000001'));
+    expect(button('Review on bitpont.com').disabled).toBe(true);
+    act(() => enter('USDT needed on Ethereum', '98'));
+    await act(async () => button('Review on bitpont.com').onPress());
+    expect(getUsdcQuote).toHaveBeenCalledTimes(1);
+    expect(Linking.openURL.mock.calls).toEqual([
+      ['https://www.bitpont.com/bridge/solana/usdc/ethereum/usdt/#bridgeTicket'],
+    ]);
   } finally {
     act(() => view.unmount());
   }

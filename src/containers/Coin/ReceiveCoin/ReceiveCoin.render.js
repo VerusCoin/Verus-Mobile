@@ -17,7 +17,7 @@ import ListSelectionModal from "../../../components/ListSelectionModal/ListSelec
 import AnimatedActivityIndicatorBox from "../../../components/AnimatedActivityIndicatorBox";
 import { coinsList } from "../../../utils/CoinData/CoinsList";
 import SolanaUsdcQuote from './SolanaUsdcQuote';
-import {canReceiveEthereumUsdc} from '../../../utils/solanaUsdcQuote';
+import {canReceiveEthereumStablecoin} from '../../../utils/solanaUsdcQuote';
 
 export const RenderReceiveCoin = function() {
   const _price = this.getPrice();
@@ -295,8 +295,8 @@ export const RenderReceiveCoin = function() {
             {'Generate invoice'}
           </Button>
         </View>
-        {canReceiveEthereumUsdc(props.activeCoin, selectedCoin, props.subWallet, addresses) && (
-          <SolanaUsdcQuote key={addresses[0]} />
+        {canReceiveEthereumStablecoin(props.activeCoin, selectedCoin, props.subWallet, addresses) && (
+          <SolanaUsdcQuote key={selectedCoin.id + addresses[0]} receive={selectedCoin.id} />
         )}
       </ScrollView>
     </View>

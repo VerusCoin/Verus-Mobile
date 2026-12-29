@@ -9,9 +9,11 @@ import {
   receiveShortfall,
   reviewUrl,
   usdcUnits,
+  usdtReviewUrl,
 } from '../../../utils/solanaUsdcQuote';
 
-export default function SolanaUsdcQuote() {
+export default function SolanaUsdcQuote({receive = 'USDC'}) {
+  const usdt = receive === 'USDT';
   const [expanded, setExpanded] = useState(false);
   const [network, setNetwork] = useState('solana');
   const bnb = network === 'bnb';
@@ -68,7 +70,7 @@ export default function SolanaUsdcQuote() {
     setLoading(true);
     const timeout = setTimeout(() => controller.abort(), 10000);
     try {
-      const result = await getUsdcQuote(amount, controller.signal, network);
+      const result = await getUsdcQuote(amount, controller.signal, network, receive);
       if (request.current === controller && !controller.signal.aborted) setQuote(result);
     } catch {
       if (request.current === controller && !controller.signal.aborted) {
@@ -95,7 +97,7 @@ export default function SolanaUsdcQuote() {
     opening.current = quote;
     setMessage('');
     try {
-      await Linking.openURL(bnb ? bnbReviewUrl : reviewUrl);
+      await Linking.openURL(usdt ? usdtReviewUrl : bnb ? bnbReviewUrl : reviewUrl);
     } catch {
       if (opening.current === quote && Date.now() < quote.expiresAt) {
         setMessage('Unable to open the browser.');
@@ -112,19 +114,23 @@ export default function SolanaUsdcQuote() {
         setTarget(null);
         setExpanded(!expanded);
       }}>
-        {expanded ? 'Hide bridge estimate' : 'Bridge USDC to Ethereum'}
+        {expanded ? 'Hide bridge estimate' : usdt ? 'Receive USDT from Solana USDC' : 'Bridge USDC to Ethereum'}
       </Button>
       {expanded && (
         <View>
-          <Button onPress={() => {
-            reset();
-            setInput('');
-            setNetwork(bnb ? 'solana' : 'bnb');
-          }}>
-            {bnb ? 'Use Solana' : 'Use BNB Smart Chain'}
-          </Button>
+          {!usdt && (
+            <Button onPress={() => {
+              reset();
+              setInput('');
+              setNetwork(bnb ? 'solana' : 'bnb');
+            }}>
+              {bnb ? 'Use Solana' : 'Use BNB Smart Chain'}
+            </Button>
+          )}
           <Text>
-            {bnb
+            {usdt
+              ? 'Send USDC from a separate Solana wallet to receive USDT on Ethereum. Keep SOL for gas.'
+              : bnb
               ? 'Send Binance-Peg USDC from BNB Smart Chain to Ethereum. Keep BNB for gas.'
               : 'Send USDC from a separate Solana wallet to Ethereum. Keep SOL for gas.'}
             {' '}Requesting an estimate shares the amount and token pair with Bitpont.
@@ -145,7 +151,7 @@ export default function SolanaUsdcQuote() {
             <View>
               <TextInput
                 mode="outlined"
-                label="USDC needed on Ethereum"
+                label={receive + ' needed on Ethereum'}
                 keyboardType="decimal-pad"
                 value={target}
                 onChangeText={setTarget}
@@ -164,7 +170,7 @@ export default function SolanaUsdcQuote() {
           {quote && (
             <View>
               <Text accessibilityLiveRegion="polite">
-                Estimated on Ethereum: {quote.estimate} USDC (minimum {quote.minimum} USDC).
+                Estimated on Ethereum: {quote.estimate} {receive} (minimum {quote.minimum} {receive}).
                 {' '}Includes {quote.fee} USDC for Bitpont. Other costs may apply.
               </Text>
               {target === null && (
@@ -174,7 +180,7 @@ export default function SolanaUsdcQuote() {
                 <Text accessibilityLiveRegion="polite">
                   {gap === '0'
                     ? 'The quoted minimum covers your target. Check it again before approval.'
-                    : 'The minimum is ' + gap + ' USDC short. Increase the source amount and request a new quote.'}
+                    : 'The minimum is ' + gap + ' ' + receive + ' short. Increase the source amount and request a new quote.'}
                 </Text>
               )}
               {!belowTarget && (
