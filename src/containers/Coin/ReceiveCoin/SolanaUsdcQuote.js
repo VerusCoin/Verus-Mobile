@@ -16,9 +16,11 @@ export default function SolanaUsdcQuote() {
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
   const request = useRef(null);
+  const opening = useRef(null);
   const amount = usdcUnits(input);
 
   function reset() {
+    opening.current = null;
     request.current?.abort();
     request.current = null;
     setLoading(false);
@@ -32,6 +34,7 @@ export default function SolanaUsdcQuote() {
     });
     return () => {
       subscription.remove();
+      opening.current = null;
       request.current?.abort();
       request.current = null;
     };
@@ -40,6 +43,7 @@ export default function SolanaUsdcQuote() {
   useEffect(() => {
     if (!quote) return;
     const timeout = setTimeout(() => {
+      opening.current = null;
       setQuote(null);
       setMessage('Quote expired. Request a new estimate.');
     }, Math.max(0, quote.expiresAt - Date.now()));
@@ -71,15 +75,23 @@ export default function SolanaUsdcQuote() {
   }
 
   async function review() {
+    if (opening.current) return;
     if (!quote || Date.now() >= quote.expiresAt) {
       setQuote(null);
       setMessage('Quote expired. Request a new estimate.');
       return;
     }
+    // A native launch can finish after the user edits or replaces the quote.
+    opening.current = quote;
+    setMessage('');
     try {
       await Linking.openURL(reviewUrl);
     } catch {
-      setMessage('Unable to open the browser.');
+      if (opening.current === quote && Date.now() < quote.expiresAt) {
+        setMessage('Unable to open the browser.');
+      }
+    } finally {
+      if (opening.current === quote) opening.current = null;
     }
   }
 
