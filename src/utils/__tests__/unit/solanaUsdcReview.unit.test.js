@@ -8,7 +8,7 @@ jest.mock('../../../components/Button', () => 'Button');
 jest.mock('../../../styles/index', () => ({wideBlock: {}}));
 jest.mock('../../solanaUsdcQuote', () => ({
   getSolanaUsdcQuote: jest.fn(),
-  reviewUrl: 'https://www.bitpont.com/bridge/solana/usdc/ethereum/usdc/',
+  reviewUrl: 'https://www.bitpont.com/bridge/solana/usdc/ethereum/usdc/#bridgeTicket',
   usdcUnits: input => input && input + '000000',
 }));
 

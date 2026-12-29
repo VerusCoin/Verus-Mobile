@@ -1,5 +1,5 @@
 import {
-  canReceiveEthereumUsdc, getSolanaUsdcQuote, usdcUnits,
+  canReceiveEthereumUsdc, getSolanaUsdcQuote, reviewUrl, usdcUnits,
 } from '../../solanaUsdcQuote';
 
 const contract = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
@@ -11,6 +11,7 @@ const originalFetch = global.fetch;
 
 afterEach(() => {
   global.fetch = originalFetch;
+  jest.restoreAllMocks();
 });
 
 test('only the main Ethereum USDC receive address is eligible', () => {
@@ -36,9 +37,10 @@ test('accepts exact source units without rounding', () => {
   }
 });
 
-function mockQuote(changes = {}) {
+function mockQuote(changes = {}, servedAt = Date.now()) {
   const token = {symbol: 'USDC', decimals: 6, isVerified: true};
   const data = {
+    provider: 'debridge',
     source: {...token, chainId: 'solana:mainnet', address: mint},
     destination: {...token, chainId: 'evm:1', address: contract},
     amount: '100000000', outAmount: '99123456', minOut: '99000000',
@@ -52,7 +54,7 @@ function mockQuote(changes = {}) {
   };
   global.fetch = jest.fn().mockResolvedValue({
     ok: true,
-    json: async () => ({resource: 'agent.bridgeQuote', state: 'available', data}),
+    json: async () => ({resource: 'agent.bridgeQuote', state: 'available', servedAt, data}),
   });
 }
 
@@ -70,11 +72,41 @@ test('requests an unsigned estimate without wallet or invoice data', async () =>
 });
 
 test.each([
-  {expiresAt: 0}, {amount: '1'}, {fee: null}, {minOut: '100000000'},
+  {provider: 'other'}, {expiresAt: 0}, {amount: '1'}, {fee: null}, {minOut: '100000000'},
   {outAmount: '1e8'}, {destination: null}, {source: {address: contract}},
   {additionalSourceFee: '1'}, {warning: 'check route'}, {executable: true},
   {submitted: true}, {reviewUrl: 'https://example.org/'},
 ])('rejects inconsistent quote %j', async changes => {
   mockQuote(changes);
   await expect(getSolanaUsdcQuote('100000000')).rejects.toThrow();
+});
+
+test('review opens the fixed market form without passing wallet data', () => {
+  expect(reviewUrl).toBe('https://www.bitpont.com/bridge/solana/usdc/ethereum/usdc/#bridgeTicket');
+});
+
+test.each([-20000, 20000, 120000])('uses server lifetime with a %i ms clock offset', async offset => {
+  const servedAt = 1800000000000;
+  const localStart = servedAt + offset;
+  jest.spyOn(Date, 'now').mockReturnValue(localStart);
+  mockQuote({expiresAt: servedAt + 30000}, servedAt);
+  const quote = await getSolanaUsdcQuote('100000000');
+  expect(quote.expiresAt).toBe(localStart + 30000);
+});
+
+test.each([null, '1800000000000', 0, 1800000000000.5, 1799999900000, 1800000030000])(
+  'rejects a missing, invalid or inconsistent server timestamp %j', async servedAt => {
+    jest.spyOn(Date, 'now').mockReturnValue(1800000000000);
+    mockQuote({expiresAt: 1800000030000}, servedAt);
+    await expect(getSolanaUsdcQuote('100000000')).rejects.toThrow();
+  },
+);
+
+test('rejects a stale reply when the request consumed the useful window', async () => {
+  const now = 1800000000000;
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+  mockQuote({expiresAt: now + 12000}, now);
+  const pending = getSolanaUsdcQuote('100000000');
+  clock.mockReturnValue(now + 8000);
+  await expect(pending).rejects.toThrow();
 });
