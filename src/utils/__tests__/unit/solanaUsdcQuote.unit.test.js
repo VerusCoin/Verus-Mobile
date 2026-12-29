@@ -1,5 +1,5 @@
 import {
-  canReceiveEthereumUsdc, getSolanaUsdcQuote, reviewUrl, usdcUnits,
+  bnbReviewUrl, canReceiveEthereumUsdc, getUsdcQuote, receiveShortfall, reviewUrl, usdcUnits,
 } from '../../solanaUsdcQuote';
 
 const contract = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
@@ -60,7 +60,7 @@ function mockQuote(changes = {}, servedAt = Date.now()) {
 
 test('requests an unsigned estimate without wallet or invoice data', async () => {
   mockQuote();
-  const result = await getSolanaUsdcQuote('100000000');
+  const result = await getUsdcQuote('100000000');
   expect(result).toMatchObject({estimate: '99.123456', minimum: '99', fee: '0.4'});
   const [url, options] = global.fetch.mock.calls[0];
   expect(url).toBe('https://www.bitpont.com/api/v1/agent/bridge/quote');
@@ -78,7 +78,7 @@ test.each([
   {submitted: true}, {reviewUrl: 'https://example.org/'},
 ])('rejects inconsistent quote %j', async changes => {
   mockQuote(changes);
-  await expect(getSolanaUsdcQuote('100000000')).rejects.toThrow();
+  await expect(getUsdcQuote('100000000')).rejects.toThrow();
 });
 
 test('review opens the fixed market form without passing wallet data', () => {
@@ -90,7 +90,7 @@ test.each([-20000, 20000, 120000])('uses server lifetime with a %i ms clock offs
   const localStart = servedAt + offset;
   jest.spyOn(Date, 'now').mockReturnValue(localStart);
   mockQuote({expiresAt: servedAt + 30000}, servedAt);
-  const quote = await getSolanaUsdcQuote('100000000');
+  const quote = await getUsdcQuote('100000000');
   expect(quote.expiresAt).toBe(localStart + 30000);
 });
 
@@ -98,7 +98,7 @@ test.each([null, '1800000000000', 0, 1800000000000.5, 1799999900000, 18000000300
   'rejects a missing, invalid or inconsistent server timestamp %j', async servedAt => {
     jest.spyOn(Date, 'now').mockReturnValue(1800000000000);
     mockQuote({expiresAt: 1800000030000}, servedAt);
-    await expect(getSolanaUsdcQuote('100000000')).rejects.toThrow();
+    await expect(getUsdcQuote('100000000')).rejects.toThrow();
   },
 );
 
@@ -106,7 +106,69 @@ test('rejects a stale reply when the request consumed the useful window', async 
   const now = 1800000000000;
   const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
   mockQuote({expiresAt: now + 12000}, now);
-  const pending = getSolanaUsdcQuote('100000000');
+  const pending = getUsdcQuote('100000000');
   clock.mockReturnValue(now + 8000);
   await expect(pending).rejects.toThrow();
+});
+
+
+test.each([
+  ['100', '99.999999', '0.000001'],
+  ['100,5', '100.000001', '0.499999'],
+  ['100', '100', '0'],
+  ['0.000001', '100.999999', '0'],
+  ['999999999.999999', '0.000001', '999999999.999998'],
+  ['00001.1', '0.9', '0.2'],
+  ['100.0000001', '99', null],
+  ['0', '99', null],
+  ['1e2', '99', null],
+  ['100', '', null],
+])('checks a local target of %s against the minimum of %s', (target, minimum, gap) => {
+  expect(receiveShortfall(target, minimum)).toBe(gap);
+});
+
+const bnbUsdc = '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d';
+const bnb = {
+  source: {chainId: 'evm:56', address: bnbUsdc, symbol: 'USDC', decimals: 18, isVerified: true},
+  amount: '31250001000000000000',
+  outAmount: '30210000',
+  minOut: '30200000',
+  reviewUrl: '/bridge/evm-56/usdc/ethereum/usdc/',
+  fee: {
+    state: 'quoted', chainId: 'evm:56', sourceAsset: bnbUsdc, bps: 40,
+    expectedBaseUnits: '125000004000000000', basis: 'source-input',
+  },
+};
+
+test('quotes Binance-Peg USDC in 18 decimals and receives Ethereum USDC in six', async () => {
+  mockQuote(bnb);
+  const quote = await getUsdcQuote(usdcUnits('31.250001'), undefined, 'bnb');
+  expect(quote).toMatchObject({estimate: '30.21', minimum: '30.2', fee: '0.125000004'});
+  expect(JSON.parse(global.fetch.mock.calls[0][1].body)).toEqual({
+    amount: bnb.amount, sourceChain: 'evm:56', destinationChain: 'evm:1',
+    from: bnbUsdc, to: contract, slippageBps: 50,
+  });
+  expect(bnbReviewUrl).toBe('https://www.bitpont.com/bridge/evm-56/usdc/ethereum/usdc/#bridgeTicket');
+});
+
+test.each([
+  {source: {...bnb.source, address: contract}},
+  {source: {...bnb.source, chainId: 'evm:1'}},
+  {source: {...bnb.source, decimals: 6}},
+  {source: {...bnb.source, isVerified: false}},
+  {amount: '31250001'},
+  {fee: {...bnb.fee, expectedBaseUnits: '125000004000000001'}},
+  {fee: {...bnb.fee, chainId: 'solana:mainnet'}},
+  {fee: {...bnb.fee, sourceAsset: mint}},
+  {additionalSourceFee: {amount: '1', symbol: 'BNB'}},
+  {reviewUrl: '/bridge/solana/usdc/ethereum/usdc/'},
+])('rejects a mismatched BNB Smart Chain preview %j', async changes => {
+  mockQuote({...bnb, ...changes});
+  await expect(getUsdcQuote('31250001', undefined, 'bnb')).rejects.toThrow();
+});
+
+test('rejects other sources before sending any request', async () => {
+  mockQuote();
+  await expect(getUsdcQuote('100000000', undefined, 'other')).rejects.toThrow();
+  expect(global.fetch).not.toHaveBeenCalled();
 });

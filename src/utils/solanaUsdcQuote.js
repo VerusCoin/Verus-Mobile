@@ -2,7 +2,9 @@ import {ERC20} from './constants/intervalConstants';
 
 const mint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 const contract = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
-const sourceChain = 'solana:mainnet';
+const bnbUsdc = '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d';
+const bnbRoute = '/bridge/evm-56/usdc/ethereum/usdc/';
+export const bnbReviewUrl = 'https://www.bitpont.com' + bnbRoute + '#bridgeTicket';
 const destinationChain = 'evm:1';
 const endpoint = 'https://www.bitpont.com/api/v1/agent/bridge/quote';
 const route = '/bridge/solana/usdc/ethereum/usdc/';
@@ -20,7 +22,7 @@ export const canReceiveEthereumUsdc = (active, selected, wallet, addresses) =>
 
 // Never round a source amount or treat an invoice amount as the bridge input.
 export function usdcUnits(input) {
-  if (!/^\d{1,9}([.,]\d{1,6})?$/.test(input)) return null;
+  if (typeof input !== 'string' || !/^\d{1,9}([.,]\d{1,6})?$/.test(input)) return null;
   const [whole, fraction = ''] = input.split(/[.,]/);
   return (whole + fraction.padEnd(6, '0')).replace(/^0+/, '') || null;
 }
@@ -28,18 +30,39 @@ export function usdcUnits(input) {
 const validUnits = value =>
   typeof value === 'string' && /^[1-9]\d{0,14}$/.test(value);
 
-const display = units => {
-  const digits = units.padStart(7, '0');
-  return (digits.slice(0, -6) + '.' + digits.slice(-6)).replace(/\.?0+$/, '');
+const display = (units, decimals = 6) => {
+  const digits = units.padStart(decimals + 1, '0');
+  return (digits.slice(0, -decimals) + '.' + digits.slice(-decimals)).replace(/\.?0+$/, '');
 };
 
-function matches(asset, chain, address) {
-  return asset?.chainId === chain && asset.address === address &&
-    asset.symbol === 'USDC' && asset.decimals === 6 && asset.isVerified === true;
+// Both inputs are capped at 15 digits in base units, within safe integer range.
+// The target stays on the device and never changes the amount sent for quoting.
+export function receiveShortfall(target, minimum) {
+  const needed = usdcUnits(target);
+  const quotedMinimum = usdcUnits(minimum);
+  if (!needed || !quotedMinimum) return null;
+  const difference = Number(needed) - Number(quotedMinimum);
+  return difference > 0 ? display(String(difference)) : '0';
 }
 
-export async function getSolanaUsdcQuote(amount, signal) {
-  if (!validUnits(amount)) throw new Error('Invalid USDC amount');
+function matches(asset, chain, address, decimals = 6) {
+  return asset?.chainId === chain && asset.address === address &&
+    asset.symbol === 'USDC' && asset.decimals === decimals && asset.isVerified === true;
+}
+
+export async function getUsdcQuote(units, signal, network = 'solana') {
+  if (!validUnits(units) || !['solana', 'bnb'].includes(network)) {
+    throw new Error('Invalid USDC request');
+  }
+  const bnb = network === 'bnb';
+  const sourceChain = bnb ? 'evm:56' : 'solana:mainnet';
+  const from = bnb ? bnbUsdc : mint;
+  // Input is always exact micro-USDC. Never coerce 18-decimal amounts to Number.
+  const amount = bnb ? units + '000000000000' : units;
+  // Four parts per thousand of a 15-digit input still fit in a safe integer.
+  const expectedFee = bnb
+    ? String(Number(units) * 4) + '000000000'
+    : String(Math.floor(Number(units) / 250));
   const requestedAt = Date.now();
   const response = await fetch(endpoint, {
     method: 'POST',
@@ -47,7 +70,7 @@ export async function getSolanaUsdcQuote(amount, signal) {
     redirect: 'error',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({
-      sourceChain, destinationChain, from: mint, to: contract, amount, slippageBps: 50,
+      sourceChain, destinationChain, from, to: contract, amount, slippageBps: 50,
     }),
     signal,
   });
@@ -67,25 +90,24 @@ export async function getSolanaUsdcQuote(amount, signal) {
   const fee = data.fee;
   const now = Date.now();
   if (resource !== 'agent.bridgeQuote' || state !== 'available' ||
-      data.provider !== 'debridge' || data.reviewUrl !== route || data.amount !== amount ||
+      data.provider !== 'debridge' || data.reviewUrl !== (bnb ? bnbRoute : route) || data.amount !== amount ||
       data.executable !== false || data.submitted !== false || data.warning != null ||
-      !matches(data.source, sourceChain, mint) ||
+      !matches(data.source, sourceChain, from, bnb ? 18 : 6) ||
       !matches(data.destination, destinationChain, contract) ||
       !validUnits(data.outAmount) || !validUnits(data.minOut) ||
       Number(data.minOut) > Number(data.outAmount) ||
       lifetime > 60000 || now < requestedAt || expiresAt <= now + 5000 ||
       data.additionalSourceFee != null ||
       fee?.state !== 'quoted' || fee.chainId !== sourceChain ||
-      fee.sourceAsset !== mint || fee.basis !== 'source-input' ||
-      fee.bps !== 40 || !validUnits(fee.expectedBaseUnits) ||
-      Number(fee.expectedBaseUnits) !== Math.floor(Number(amount) / 250)) {
+      fee.sourceAsset !== from || fee.basis !== 'source-input' ||
+      fee.bps !== 40 || expectedFee === '0' || fee.expectedBaseUnits !== expectedFee) {
     throw new Error('Unexpected quote');
   }
 
   return {
     estimate: display(data.outAmount),
     minimum: display(data.minOut),
-    fee: display(fee.expectedBaseUnits),
+    fee: display(fee.expectedBaseUnits, bnb ? 18 : 6),
     expiresAt,
   };
 }

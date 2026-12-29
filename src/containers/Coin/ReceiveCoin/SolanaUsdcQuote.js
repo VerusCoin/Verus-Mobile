@@ -4,20 +4,27 @@ import {Text, TextInput} from 'react-native-paper';
 import Button from '../../../components/Button';
 import Styles from '../../../styles/index';
 import {
-  getSolanaUsdcQuote,
+  bnbReviewUrl,
+  getUsdcQuote,
+  receiveShortfall,
   reviewUrl,
   usdcUnits,
 } from '../../../utils/solanaUsdcQuote';
 
 export default function SolanaUsdcQuote() {
   const [expanded, setExpanded] = useState(false);
+  const [network, setNetwork] = useState('solana');
+  const bnb = network === 'bnb';
   const [input, setInput] = useState('');
   const [quote, setQuote] = useState(null);
+  const [target, setTarget] = useState(null);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
   const request = useRef(null);
   const opening = useRef(null);
   const amount = usdcUnits(input);
+  const gap = target && quote ? receiveShortfall(target, quote.minimum) : null;
+  const belowTarget = !!target && gap !== '0';
 
   function reset() {
     opening.current = null;
@@ -30,7 +37,10 @@ export default function SolanaUsdcQuote() {
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', state => {
-      if (state !== 'active') reset();
+      if (state !== 'active') {
+        reset();
+        setTarget(null);
+      }
     });
     return () => {
       subscription.remove();
@@ -58,7 +68,7 @@ export default function SolanaUsdcQuote() {
     setLoading(true);
     const timeout = setTimeout(() => controller.abort(), 10000);
     try {
-      const result = await getSolanaUsdcQuote(amount, controller.signal);
+      const result = await getUsdcQuote(amount, controller.signal, network);
       if (request.current === controller && !controller.signal.aborted) setQuote(result);
     } catch {
       if (request.current === controller && !controller.signal.aborted) {
@@ -75,7 +85,7 @@ export default function SolanaUsdcQuote() {
   }
 
   async function review() {
-    if (opening.current) return;
+    if (opening.current || belowTarget) return;
     if (!quote || Date.now() >= quote.expiresAt) {
       setQuote(null);
       setMessage('Quote expired. Request a new estimate.');
@@ -85,7 +95,7 @@ export default function SolanaUsdcQuote() {
     opening.current = quote;
     setMessage('');
     try {
-      await Linking.openURL(reviewUrl);
+      await Linking.openURL(bnb ? bnbReviewUrl : reviewUrl);
     } catch {
       if (opening.current === quote && Date.now() < quote.expiresAt) {
         setMessage('Unable to open the browser.');
@@ -99,20 +109,30 @@ export default function SolanaUsdcQuote() {
     <View style={Styles.wideBlock}>
       <Button onPress={() => {
         reset();
+        setTarget(null);
         setExpanded(!expanded);
       }}>
-        {expanded ? 'Hide bridge estimate' : 'Receive USDC from Solana'}
+        {expanded ? 'Hide bridge estimate' : 'Bridge USDC to Ethereum'}
       </Button>
       {expanded && (
         <View>
+          <Button onPress={() => {
+            reset();
+            setInput('');
+            setNetwork(bnb ? 'solana' : 'bnb');
+          }}>
+            {bnb ? 'Use Solana' : 'Use BNB Smart Chain'}
+          </Button>
           <Text>
-            Send USDC from a separate Solana wallet to Ethereum. Requesting an estimate
-            shares the amount and token pair with Bitpont. Your address stays here.
-            The quote includes a 0.40% Bitpont fee. Keep SOL for gas.
+            {bnb
+              ? 'Send Binance-Peg USDC from BNB Smart Chain to Ethereum. Keep BNB for gas.'
+              : 'Send USDC from a separate Solana wallet to Ethereum. Keep SOL for gas.'}
+            {' '}Requesting an estimate shares the amount and token pair with Bitpont.
+            Your address stays here. The deBridge quote includes a 0.40% Bitpont fee.
           </Text>
           <TextInput
             mode="outlined"
-            label="USDC to send on Solana"
+            label={bnb ? 'Binance-Peg USDC to send' : 'USDC to send on Solana'}
             keyboardType="decimal-pad"
             value={input}
             onChangeText={value => {
@@ -121,6 +141,22 @@ export default function SolanaUsdcQuote() {
             }}
           />
           {input !== '' && !amount && <Text>Enter a positive amount with up to 6 decimals.</Text>}
+          {target !== null && (
+            <View>
+              <TextInput
+                mode="outlined"
+                label="USDC needed on Ethereum"
+                keyboardType="decimal-pad"
+                value={target}
+                onChangeText={setTarget}
+              />
+              <Text>Only the source amount is sent. This target stays on your device.</Text>
+              {!!target && !usdcUnits(target) && (
+                <Text>Enter a positive target with up to 6 decimals.</Text>
+              )}
+              <Button onPress={() => setTarget(null)}>Remove target</Button>
+            </View>
+          )}
           <Button disabled={!amount || loading} loading={loading} onPress={preview}>
             Get Bitpont quote
           </Button>
@@ -131,12 +167,24 @@ export default function SolanaUsdcQuote() {
                 Estimated on Ethereum: {quote.estimate} USDC (minimum {quote.minimum} USDC).
                 {' '}Includes {quote.fee} USDC for Bitpont. Other costs may apply.
               </Text>
-              <Text>
-                Copy the Ethereum address above. In your browser, enter the amount,
-                paste and verify the recipient, then check the new quote before
-                approving with your Solana wallet.
-              </Text>
-              <Button onPress={review}>Review on bitpont.com</Button>
+              {target === null && (
+                <Button onPress={() => setTarget('')}>Check a receive target</Button>
+              )}
+              {gap !== null && (
+                <Text accessibilityLiveRegion="polite">
+                  {gap === '0'
+                    ? 'The quoted minimum covers your target. Check it again before approval.'
+                    : 'The minimum is ' + gap + ' USDC short. Increase the source amount and request a new quote.'}
+                </Text>
+              )}
+              {!belowTarget && (
+                <Text>
+                  Copy the Ethereum address above. In your browser, enter the amount,
+                  paste and verify the recipient, then check the new quote before
+                  approving with your source wallet.
+                </Text>
+              )}
+              <Button disabled={belowTarget} onPress={review}>Review on bitpont.com</Button>
             </View>
           )}
         </View>
