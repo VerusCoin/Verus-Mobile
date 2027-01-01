@@ -77,6 +77,9 @@ keystore.properties
 /.pnpm-store/
 /androidx/
 
+# Local PR review documents and evidence
+/docs/pr-266-review/
+
 # CocoaPods
 /ios/Pods/
 android/app/src/main/res/drawable-hdpi/node_modules_reactnavigation_stack_src_views_assets_backicon.png

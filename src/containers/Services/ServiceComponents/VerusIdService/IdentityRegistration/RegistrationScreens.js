@@ -41,6 +41,7 @@ import {
   registrationFundingSources,
 } from './fundingSources';
 import {formatRegistrationAmount} from '../../../../../utils/identityRegistration/costs';
+import {confirmableDeletionKind} from '../../../../../utils/identityRegistration/deletion';
 import {
   getRegistrationReferralInfo,
   registrationReferralNamespace,
@@ -67,48 +68,57 @@ const useRegistrationAction = () => {
   };
 };
 
-const confirmRegistrationDeletion = (record, remove, close) => {
-  const kind = record.deletionKind;
-
-  if (!kind) {
-    close();
-    return;
-  }
-
-  let message = kind === 'completed'
-    ? 'Remove this finished registration from the list? Your identity stays registered and linked wallets are kept.'
-    : 'Remove this saved draft? No payment has been sent.';
+// Every saved registration can be deleted. Its stage only decides what its
+// owner is warned about first.
+const registrationDeletionWarning = (record, kind) => {
+  if (kind === 'draft') return 'Remove this saved draft? No payment has been sent.';
+  if (kind === 'completed')
+    return 'Remove this finished registration from the list? Your identity stays registered and linked wallets are kept.';
 
   if (kind === 'commitment') {
-    const fee = record.commitmentFee || record.quote?.commitmentFee;
-    let amount;
+    let fee = 'The commitment fee already paid';
 
     try {
-      amount = formatRegistrationAmount(fee);
+      const systemId = record.systemId || record.quote?.systemID;
+      const amount = formatRegistrationAmount(record.commitmentFee || record.quote?.commitmentFee);
+      const currency = currencyLabel(systemId, {
+        [systemId]: record.chainTicker,
+        ...record.currencyNames,
+      });
+      fee = `The ${amount} ${currency} commitment fee`;
     } catch (_) {
-      close();
-      return;
+      // The saved amount cannot be shown. The loss is the same.
     }
 
-    const systemId = record.systemId || record.quote?.systemID;
-    const currency = currencyLabel(systemId, {
-      [systemId]: record.chainTicker,
-      ...record.currencyNames,
-    });
-    message = `Deleting permanently removes the saved commitment secret. The ${amount} ${currency} commitment fee will be lost forever, and you cannot finish this registration. This cannot be undone.`;
+    return `Deleting permanently removes the saved commitment secret. ${fee} will be lost forever, and you cannot finish this registration. This cannot be undone.`;
   }
 
-  Alert.alert(`Delete ${record.displayName}?`, message, [
-    {text: 'Keep registration', style: 'cancel', onPress: close},
-    {
-      text: 'Delete',
-      style: 'destructive',
-      onPress: () => {
-        close();
-        return remove();
+  return 'A payment for this registration was signed and may have been sent. Deleting this record cannot cancel it: ' +
+    'if it confirms, the identity is still created and you can add it with Link identities. ' +
+    'The saved commitment secret and transactions are permanently removed, so an unfinished registration can no longer be ' +
+    'checked, retried or completed, and fees already paid are not refunded. This cannot be undone.';
+};
+
+// `remove` receives the classification whose warning was accepted.
+const confirmRegistrationDeletion = (record, remove, close) => {
+  const kind = confirmableDeletionKind(record.deletionKind);
+
+  Alert.alert(
+    `Delete ${record.displayName || record.name || 'this registration'}?`,
+    registrationDeletionWarning(record, kind),
+    [
+      {text: 'Keep registration', style: 'cancel', onPress: close},
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => {
+          close();
+          return remove(kind);
+        },
       },
-    },
-  ], {cancelable: true, onDismiss: close});
+    ],
+    {cancelable: true, onDismiss: close},
+  );
 };
 
 export function IdentityRegistrationStart({navigation, route}) {
@@ -118,10 +128,15 @@ export function IdentityRegistrationStart({navigation, route}) {
   const [deletingJobId, setDeletingJobId] = useState(null);
   const deletePromptOpen = useRef(false);
   const {busy, error, run, running} = useRegistrationAction();
+  // Deleting has its own guard, so no other action on this screen can make a
+  // saved registration impossible to remove, however long that action takes.
+  const deletion = useRegistrationAction();
+  const clearDeletionError = deletion.setError;
 
   const refresh = useCallback(() => {
     if (running.current) return;
     setLoaded(false);
+    clearDeletionError(null);
 
     return run(async context => {
       try {
@@ -133,7 +148,7 @@ export function IdentityRegistrationStart({navigation, route}) {
         throw new Error('Saved registrations could not be loaded. Your registration data has not been changed. Please try again.');
       }
     }, () => setLoaded(true));
-  }, [run, running]);
+  }, [run, running, clearDeletionError]);
 
   useFocusEffect(useCallback(() => {
     refresh();
@@ -161,12 +176,12 @@ export function IdentityRegistrationStart({navigation, route}) {
   };
 
   const confirmDelete = job => {
-    if (busy || deletePromptOpen.current) return;
+    if (deletion.running.current || deletePromptOpen.current) return;
 
     deletePromptOpen.current = true;
-    confirmRegistrationDeletion(job, () => {
+    confirmRegistrationDeletion(job, kind => {
       setDeletingJobId(job.id);
-      return run(context => deleteRegistration(job.id, job.deletionKind, context))
+      return deletion.run(context => deleteRegistration(job.id, kind, context))
         .finally(() => setDeletingJobId(null));
     }, () => {
       deletePromptOpen.current = false;
@@ -209,12 +224,13 @@ export function IdentityRegistrationStart({navigation, route}) {
     disabled={busy || !loaded}
     busy={busy && openingJobId === job.id}
     onPress={() => open(job)}
-    onDelete={job.deletionKind ? () => confirmDelete(job) : undefined}
-    deleting={busy && deletingJobId === job.id}
+    onDelete={() => confirmDelete(job)}
+    deleteDisabled={!loaded || deletion.busy}
+    deleting={deletion.busy && deletingJobId === job.id}
   />;
 
   return <RegistrationPage
-    error={error}
+    error={deletion.error || error}
     onRefresh={refresh}
     refreshing={busy && !loaded}
     footer={
@@ -626,6 +642,10 @@ export function IdentityRegistrationProgress({navigation, route}) {
   const background = useRef(null);
   const currentReview = useRef(null);
   const {context, busy, error, run, running} = useRegistrationAction();
+  // The list summary is enough to delete a registration that cannot be loaded
+  // or checked here, and deleting never waits for this screen's other actions.
+  const summary = useSelector(state => state.channelStore_verusid.registrationJobs?.[jobId]);
+  const deletion = useRegistrationAction();
 
   const updateReview = useCallback(value => {
     currentReview.current = value;
@@ -778,12 +798,17 @@ export function IdentityRegistrationProgress({navigation, route}) {
     ],
   });
 
+  // Every save publishes the summary, so its classification is the current one.
+  const saved = review || summary
+    ? {...summary, ...review, deletionKind: summary?.deletionKind || review?.deletionKind}
+    : null;
+
   const confirmDelete = () => {
-    if (running.current || promptOpen.current) return;
+    if (!saved || deletion.running.current || promptOpen.current) return;
 
     promptOpen.current = true;
-    confirmRegistrationDeletion(review,
-      () => runForeground(requestContext => deleteRegistration(jobId, review.deletionKind, requestContext), openOverview),
+    confirmRegistrationDeletion(saved,
+      kind => deletion.run(requestContext => deleteRegistration(jobId, kind, requestContext), openOverview),
       () => {
         promptOpen.current = false;
       });
@@ -813,7 +838,7 @@ export function IdentityRegistrationProgress({navigation, route}) {
   else if (state.kind === 'attention') action = {label: 'Check status', onPress: refresh};
 
   return <RegistrationPage
-    error={error || loadError}
+    error={deletion.error || error || loadError}
     footer={review
       ? <ActionButton disabled={busy} busy={busy} onPress={action.onPress}>{action.label}</ActionButton>
       : <ActionButton disabled={busy || !loadError} busy={busy} onPress={refresh}>Check status</ActionButton>
@@ -852,7 +877,7 @@ export function IdentityRegistrationProgress({navigation, route}) {
       </View>}
       {!state.chainComplete && action.label !== 'Check status' && <ActionButton secondary disabled={busy} onPress={refresh}>Check status</ActionButton>}
       {action.onPress !== openOverview && <ActionButton secondary disabled={busy} onPress={openOverview}>All registrations</ActionButton>}
-      {!!review.deletionKind && <ActionButton secondary disabled={busy} onPress={confirmDelete}>Delete saved registration</ActionButton>}
     </>}
+    {!!saved && <ActionButton secondary busy={deletion.busy} onPress={confirmDelete}>Delete saved registration</ActionButton>}
   </RegistrationPage>;
 }

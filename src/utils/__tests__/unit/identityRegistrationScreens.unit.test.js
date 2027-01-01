@@ -1079,7 +1079,12 @@ it('returns from progress to saved registrations without creating or resubmittin
 it.each([
   ['draft', 'commitment_prepared', 'No payment has been sent.'],
   ['completed', 'complete', 'Your identity stays registered'],
-])('deletes a %s from the home list only after confirmation', async (deletionKind, status, warning) => {
+  ['commitment', 'commitment_spent', 'The commitment fee already paid will be lost forever'],
+  ['registration', 'registration_signed', 'was signed and may have been sent'],
+  ['registration', 'registration_broadcast', 'Deleting this record cannot cancel it'],
+  ['registration', 'registration_broadcast_unknown', 'you can add it with Link identities'],
+  ['registration', 'registration_expired', 'fees already paid are not refunded'],
+])('deletes a %s from the home list in state %s only after confirmation', async (deletionKind, status, warning) => {
   mockState.channelStore_verusid.registrationJobs.saved = {id: 'saved', displayName: 'saved@', status, deletionKind, createdAt: 1};
   mockApi.deleteRegistration.mockImplementation(async () => { delete mockState.channelStore_verusid.registrationJobs.saved; });
   const view = await mount(IdentityRegistrationStart);
@@ -1124,14 +1129,188 @@ it('shows the exact paid-commitment loss warning from a home summary', async () 
   expect(mockApi.deleteRegistration).not.toHaveBeenCalled();
 });
 
-it('never offers deletion for an unsettled signed registration', async () => {
-  setSavedReview({...review, status: 'registration_broadcast', deletionKind: null});
-  const progress = await mount(IdentityRegistrationProgress);
-  expect(button(progress, 'Delete saved registration')).toBeUndefined();
-  mockState.channelStore_verusid.registrationJobs.saved = {id: 'saved', displayName: 'saved@', status: 'registration_signed', deletionKind: null, createdAt: 1};
-  const home = await mount(IdentityRegistrationStart);
-  expect(home.root.findAllByProps({accessibilityLabel: 'Delete saved registration for saved@'})).toHaveLength(0);
+const deleteSaved = view => view.root.findByProps({accessibilityLabel: 'Delete saved registration for saved@'});
+const lastAlert = () => mockAlert.mock.calls[mockAlert.mock.calls.length - 1];
+const confirmDeletion = () => act(async () => lastAlert()[2].find(action => action.text === 'Delete').onPress());
+
+it('offers deletion for an unsettled signed registration behind its signed-payment warning', async () => {
+  const navigation = {navigate: jest.fn(), replace: jest.fn()};
+  setSavedReview({...review, status: 'registration_broadcast', deletionKind: 'registration'});
+  const progress = await mount(IdentityRegistrationProgress, {navigation});
+  await press(button(progress, 'Delete saved registration'));
+  expect(lastAlert()[0]).toBe('Delete alice@?');
+  expect(lastAlert()[1]).toContain('was signed and may have been sent');
+  expect(lastAlert()[1]).toContain('This cannot be undone');
+  expect(lastAlert()[2].find(action => action.text === 'Delete').style).toBe('destructive');
   expect(mockApi.deleteRegistration).not.toHaveBeenCalled();
+  await confirmDeletion();
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'registration', expect.any(Object));
+  expect(navigation.navigate).toHaveBeenCalledWith('IdentityRegistrationStart');
+  expect(mockApi.retryBroadcast).not.toHaveBeenCalled();
+  expect(mockApi.approveRegistration).not.toHaveBeenCalled();
+});
+
+it.each([undefined, null, 'a-classification-from-another-version'])(
+  'always offers deletion from the home list, using the strongest warning for classification %p', async deletionKind => {
+    mockState.channelStore_verusid.registrationJobs.saved = {id: 'saved', displayName: 'saved@', status: 'registration_signed', deletionKind, createdAt: 1};
+    const view = await mount(IdentityRegistrationStart);
+    expect(deleteSaved(view).props.disabled).toBe(false);
+    await press(deleteSaved(view));
+    expect(lastAlert()[1]).toContain('was signed and may have been sent');
+    await confirmDeletion();
+    expect(mockApi.deleteRegistration).toHaveBeenCalledWith('saved', 'registration', expect.any(Object));
+  },
+);
+
+it.each([undefined, 'not-an-amount', ''])('still asks before deleting a commitment whose saved fee (%p) cannot be shown', async commitmentFee => {
+  mockState.channelStore_verusid.registrationJobs.saved = {
+    id: 'saved', displayName: 'saved@', status: 'commitment_confirmed', deletionKind: 'commitment', commitmentFee, createdAt: 1,
+  };
+  const view = await mount(IdentityRegistrationStart);
+  await press(deleteSaved(view));
+  expect(mockAlert).toHaveBeenCalledTimes(1);
+  expect(lastAlert()[1]).toContain('The commitment fee already paid will be lost forever');
+  expect(lastAlert()[1]).toContain('cannot finish this registration');
+  await confirmDeletion();
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('saved', 'commitment', expect.any(Object));
+});
+
+it('names a registration without a display name when asking to delete it', async () => {
+  mockState.channelStore_verusid.registrationJobs.saved = {id: 'saved', status: 'commitment_prepared', deletionKind: 'draft', createdAt: 1};
+  const view = await mount(IdentityRegistrationStart);
+  await press(view.root.findAllByType('Pressable').find(node =>
+    String(node.props.accessibilityLabel).startsWith('Delete saved registration for')));
+  expect(lastAlert()[0]).toBe('Delete this registration?');
+});
+
+it('keeps deletion available on the home list while another registration is still being opened', async () => {
+  mockState.channelStore_verusid.registrationJobs = {
+    stuck: {id: 'stuck', displayName: 'stuck@', status: 'registration_expired', deletionKind: 'registration', createdAt: 2},
+    saved: {id: 'saved', displayName: 'saved@', status: 'registration_signed', deletionKind: 'registration', createdAt: 1},
+  };
+  // Opening the expired registration asks a server that never answers.
+  mockApi.prepareRegistration.mockReturnValue(new Promise(() => {}));
+  mockApi.deleteRegistration.mockImplementation(async id => { delete mockState.channelStore_verusid.registrationJobs[id]; });
+  const view = await mount(IdentityRegistrationStart);
+  // Start opening without waiting for it: it never settles.
+  await act(async () => { button(view, 'stuck@').props.onPress(); });
+  expect(mockApi.prepareRegistration).toHaveBeenCalledTimes(1);
+  expect(button(view, 'saved@').props.disabled).toBe(true);
+  expect(footerAction(view, 'Create a VerusID').props.disabled).toBe(true);
+
+  expect(deleteSaved(view).props.disabled).toBe(false);
+  await press(deleteSaved(view));
+  await confirmDeletion();
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('saved', 'registration', expect.any(Object));
+  expect(textContent(view.root)).not.toContain('saved@');
+
+  // The registration that is stuck opening can be removed as well.
+  const deleteStuck = () => view.root.findByProps({accessibilityLabel: 'Delete saved registration for stuck@'});
+  expect(deleteStuck().props.disabled).toBe(false);
+  await press(deleteStuck());
+  await confirmDeletion();
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('stuck', 'registration', expect.any(Object));
+  expect(textContent(view.root)).not.toContain('stuck@');
+});
+
+it('shows a failed deletion on the home list, keeps the registration and clears the message on refresh', async () => {
+  mockState.channelStore_verusid.registrationJobs.saved = {id: 'saved', displayName: 'saved@', status: 'registration_signed', deletionKind: 'registration', createdAt: 1};
+  mockApi.deleteRegistration.mockRejectedValueOnce(new Error('Registration changed. Review its current status before deleting it.'));
+  const view = await mount(IdentityRegistrationStart);
+  await press(deleteSaved(view));
+  await confirmDeletion();
+  expect(textContent(view.root)).toContain('Registration changed. Review its current status before deleting it.');
+  expect(textContent(view.root)).toContain('saved@');
+  expect(deleteSaved(view).props.disabled).toBe(false);
+
+  await pullRefresh(view);
+  expect(view.root.findAllByProps({accessibilityRole: 'alert'})).toHaveLength(0);
+
+  await press(deleteSaved(view));
+  await confirmDeletion();
+  expect(mockApi.deleteRegistration).toHaveBeenCalledTimes(2);
+});
+
+it('runs one deletion at a time from the home list', async () => {
+  mockState.channelStore_verusid.registrationJobs = {
+    other: {id: 'other', displayName: 'other@', status: 'commitment_prepared', deletionKind: 'draft', createdAt: 2},
+    saved: {id: 'saved', displayName: 'saved@', status: 'commitment_prepared', deletionKind: 'draft', createdAt: 1},
+  };
+  let finishDeleting;
+  mockApi.deleteRegistration.mockReturnValueOnce(new Promise(resolve => {finishDeleting = resolve;}));
+  const view = await mount(IdentityRegistrationStart);
+  await press(deleteSaved(view));
+  let deleting;
+  await act(async () => { deleting = lastAlert()[2].find(action => action.text === 'Delete').onPress(); });
+
+  expect(deleteSaved(view).props.accessibilityState).toEqual({disabled: true, busy: true});
+  const deleteOther = view.root.findByProps({accessibilityLabel: 'Delete saved registration for other@'});
+  expect(deleteOther.props.disabled).toBe(true);
+  await press(deleteOther);
+  expect(mockAlert).toHaveBeenCalledTimes(1);
+
+  await act(async () => { finishDeleting(); await deleting; });
+  expect(view.root.findByProps({accessibilityLabel: 'Delete saved registration for other@'}).props.disabled).toBe(false);
+  expect(mockApi.deleteRegistration).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ['cannot be checked', () => mockApi.reconcileRegistration.mockRejectedValue(new Error('Unable to reach the server.'))],
+  ['is still being checked by a server that never answers', () => mockApi.reconcileRegistration.mockReturnValue(new Promise(() => {}))],
+])('deletes from progress using the saved summary when the registration %s', async (_description, arrange) => {
+  const navigation = {navigate: jest.fn(), replace: jest.fn()};
+  mockState.channelStore_verusid.registrationJobs.job = {
+    id: 'job', displayName: 'alice@', status: 'registration_signed', deletionKind: 'registration', createdAt: 1,
+  };
+  arrange();
+  const view = await mount(IdentityRegistrationProgress, {navigation});
+  expect(textContent(view.root)).not.toContain('Registration paid');
+
+  const remove = button(view, 'Delete saved registration');
+  expect(remove.props.disabled).toBeFalsy();
+  await press(remove);
+  expect(lastAlert()[0]).toBe('Delete alice@?');
+  expect(lastAlert()[1]).toContain('was signed and may have been sent');
+  await confirmDeletion();
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'registration', expect.any(Object));
+  expect(navigation.navigate).toHaveBeenCalledWith('IdentityRegistrationStart');
+});
+
+it('deletes from progress while its own action is still running', async () => {
+  const navigation = {navigate: jest.fn(), replace: jest.fn()};
+  setSavedReview({...review, status: 'registration_signed', deletionKind: 'registration'});
+  mockApi.retryBroadcast.mockReturnValue(new Promise(() => {}));
+  const view = await mount(IdentityRegistrationProgress, {navigation});
+  // Start the action without waiting for it: it never settles.
+  await act(async () => { button(view, 'Retry sending').props.onPress(); });
+  expect(mockApi.retryBroadcast).toHaveBeenCalledTimes(1);
+  expect(button(view, 'All registrations').props.disabled).toBe(true);
+
+  const remove = button(view, 'Delete saved registration');
+  expect(remove.props.disabled).toBeFalsy();
+  await press(remove);
+  await confirmDeletion();
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'registration', expect.any(Object));
+  expect(navigation.navigate).toHaveBeenCalledWith('IdentityRegistrationStart');
+});
+
+it('warns from the current saved classification when the progress review on screen is older', async () => {
+  setSavedReview({...review, status: 'registration_prepared', deletionKind: 'commitment'});
+  mockState.channelStore_verusid.registrationJobs.job = {
+    id: 'job', displayName: 'alice@', status: 'registration_signed', deletionKind: 'registration', createdAt: 1,
+  };
+  const view = await mount(IdentityRegistrationProgress);
+  await press(button(view, 'Delete saved registration'));
+  expect(lastAlert()[1]).toContain('was signed and may have been sent');
+  await confirmDeletion();
+  expect(mockApi.deleteRegistration).toHaveBeenCalledWith('job', 'registration', expect.any(Object));
+});
+
+it('offers no deletion from progress when nothing is known about the registration', async () => {
+  mockApi.reconcileRegistration.mockRejectedValue(new Error('Identity registration was not found in this wallet.'));
+  const view = await mount(IdentityRegistrationProgress);
+  expect(textContent(view.root)).toContain('Identity registration was not found in this wallet.');
+  expect(button(view, 'Delete saved registration')).toBeUndefined();
 });
 
 it('passes the deletion kind the user confirmed and keeps a changed registration when deletion is rejected', async () => {

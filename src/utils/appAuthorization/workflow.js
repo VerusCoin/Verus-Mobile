@@ -326,7 +326,7 @@ export const loadAuthorizationReview = (jobId, options) =>
         requestedUserID: requestedUsers.length === 1 ? requestedUsers[0] : null,
         appEncryption: appEncryption && {
           returnESK: appEncryption.returnESK(),
-          hasDerivationID: appEncryption.hasDerivationID(),
+          hasDerivationID: appEncryption.hasSecondaryDerivationID(),
         },
         appName: app.fullyqualifiedname || job.appId,
         offers: (authorization.offeredIdentities || []).map(offer => ({

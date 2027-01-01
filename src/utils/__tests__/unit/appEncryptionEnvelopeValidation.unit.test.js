@@ -139,7 +139,7 @@ describe('app encryption envelope validation before key access', () => {
     async returnESK => {
       const value = request({
         encryptResponseToAddress: undefined,
-        derivationID: compact('channel'),
+        secondaryDerivationID: compact('channel'),
         flags: returnESK
           ? AppEncryptionRequestDetails.FLAG_RETURN_ESK
           : new BN(0),

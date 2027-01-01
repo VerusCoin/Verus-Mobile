@@ -527,6 +527,37 @@ it('shows the submitted approval from the returned job without loading the revie
   expect(button('Review fees')).toBeUndefined();
 });
 
+it('shows no loading spinner while the fee review waits for the user', async () => {
+  const refreshing = () => view.root.findByType('ScrollView').props.refreshControl.props.refreshing;
+  let finishSubmit;
+  mockApprove.mockImplementation(async (_jobId, _selection, context) => {
+    await context.confirmFees(verifiedFeeReview);
+    await new Promise(resolve => {finishSubmit = resolve;});
+    return {id: 'saved-job', status: 'waiting', selectionsLocked: true,
+      selectedIdentity: {identityID: 'user', systemID: 'system'}, storageBindings: [], grantTxid: 'ab'.repeat(32)};
+  });
+  await mount();
+  expect(refreshing()).toBe(false);
+
+  let operation;
+  await act(async () => {
+    operation = button('Review fees').props.onPress();
+  });
+
+  // The approval can be pressed, so nothing may look as if it is still loading.
+  const approve = button('Approve connection');
+  expect(approve.props.disabled).toBeFalsy();
+  expect(approve.props.loading).toBeFalsy();
+  expect(refreshing()).toBe(false);
+  expect(view.root.findAllByType('ActivityIndicator')).toHaveLength(0);
+
+  // Submitting after the approval is loading again, with its action disabled.
+  await act(async () => { approve.props.onPress(); });
+  expect(refreshing()).toBe(true);
+  await act(async () => { finishSubmit(); await operation; });
+  expect(refreshing()).toBe(false);
+});
+
 it('shows why a waiting request came back to review and reviews fees again', async () => {
   mockLoadReview.mockResolvedValue({
     ...initialReview,

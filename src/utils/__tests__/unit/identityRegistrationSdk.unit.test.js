@@ -102,6 +102,11 @@ jest.mock('../../../actions/actions/services/dispatchers/verusid/registration', 
       mockEncryptedJobs.delete(id);
       return {jobId: id};
     },
+    // The owner's deletion reads no receipt and checks no revision.
+    deleteRegistrationJob: async id => {
+      mockEncryptedJobs.delete(id);
+      return {jobId: id};
+    },
     publishRegistrationState: jest.fn(),
   };
 });

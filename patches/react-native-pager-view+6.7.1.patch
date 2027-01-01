@@ -1,0 +1,152 @@
+diff --git a/node_modules/react-native-pager-view/ios/RNCPagerView.m b/node_modules/react-native-pager-view/ios/RNCPagerView.m
+--- a/node_modules/react-native-pager-view/ios/RNCPagerView.m
++++ b/node_modules/react-native-pager-view/ios/RNCPagerView.m
+@@ -30,6 +30,9 @@
+ 
+ @implementation RNCPagerView {
+     uint16_t _coalescingKey;
++    // Counts transitions, so that work scheduled for one can tell when a newer
++    // one has replaced it.
++    NSUInteger _transition;
+ }
+ 
+ - (instancetype)initWithEventDispatcher:(RCTEventDispatcher *)eventDispatcher {
+@@ -176,22 +179,29 @@
+ 
+     __weak RNCPagerView *weakSelf = self;
+     uint16_t coalescingKey = _coalescingKey++;
++    NSUInteger transition = ++_transition;
+     
+     if (animated == YES) {
+         self.animating = YES;
+     }
+     
+-    [self.reactPageViewController setViewControllers:@[controller]
+-                                           direction:direction
+-                                            animated:animated
+-                                          completion:^(BOOL finished) {
++    // Touch on the pages is off until this runs. UIKit does not report the
++    // completion of every animated transition, so -recoverTransition: can run
++    // it as well. It runs once.
++    __block BOOL completed = NO;
++    void (^complete)(BOOL) = ^(BOOL finished) {
+         __strong typeof(self) strongSelf = weakSelf;
++        if (completed || strongSelf == nil) {
++            return;
++        }
++        completed = YES;
+         strongSelf.currentIndex = index;
+         strongSelf.currentView = controller.view;
+         
+         [strongSelf enableSwipe];
+         
+-        if (finished) {
++        // An interrupted transition is over as well, unless a newer one started.
++        if (finished || transition == strongSelf->_transition) {
+             strongSelf.animating = NO;
+         }
+         
+@@ -203,7 +213,93 @@
+                 strongSelf.lastReportedIndex = strongSelf.currentIndex;
+             }
+         }
+-    }];
++    };
++    
++    void (^start)(void) = ^{
++        __strong typeof(self) strongSelf = weakSelf;
++        // A newer transition replaces one that has not started yet.
++        if (strongSelf == nil || transition != strongSelf->_transition) {
++            return;
++        }
++        
++        if (animated == YES) {
++            [strongSelf.reactPageViewController.view layoutIfNeeded];
++        }
++        
++        [strongSelf.reactPageViewController setViewControllers:@[controller]
++                                                     direction:direction
++                                                      animated:animated
++                                                    completion:complete];
++        
++        if (animated == YES) {
++            [strongSelf recoverTransition:transition
++                                       to:controller
++                                direction:direction
++                                 complete:complete
++                              isCompleted:^BOOL {
++                return completed;
++            }
++                                    check:0
++                               lastOffset:CGPointZero];
++        }
++    };
++    
++    // UIKit cancels a slide, and never reports its completion, when a size
++    // change is laid out after the slide has started. React applies the layout
++    // of an update after its commands, so start the slide on the next turn of
++    // the main queue and lay out whatever is pending first. The first page is
++    // shown without a slide and needs no delay.
++    if (animated == YES && currentVCs.count > 0) {
++        dispatch_async(dispatch_get_main_queue(), start);
++    } else {
++        start();
++    }
++}
++
++// A slide that has started can still be interrupted, for example when the pager
++// is resized halfway. UIKit then never calls the completion handler and makes
++// every later transition wait for the broken one, which would leave the pages
++// untouchable. Once the slide has stopped moving, put the page view controller
++// back into a clean state without animation and finish the transition here.
++- (void)recoverTransition:(NSUInteger)transition
++                       to:(UIViewController *)controller
++                direction:(UIPageViewControllerNavigationDirection)direction
++                 complete:(void (^)(BOOL))complete
++              isCompleted:(BOOL (^)(void))isCompleted
++                    check:(NSInteger)check
++               lastOffset:(CGPoint)lastOffset {
++    __weak RNCPagerView *weakSelf = self;
++    
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
++        __strong typeof(self) strongSelf = weakSelf;
++        if (strongSelf == nil || isCompleted() || transition != strongSelf->_transition) {
++            return;
++        }
++        
++        UIScrollView *scrollView = strongSelf.scrollView;
++        CGPoint offset = scrollView.contentOffset;
++        BOOL stopped = check > 0 && !scrollView.isDragging && !scrollView.isDecelerating &&
++            fabs(offset.x - lastOffset.x) < 0.5 && fabs(offset.y - lastOffset.y) < 0.5;
++        
++        // A slide takes about a third of a second. After a full second it is
++        // finished here whatever state it is in.
++        if (stopped || check >= 9) {
++            [strongSelf.reactPageViewController setViewControllers:@[controller]
++                                                         direction:direction
++                                                          animated:NO
++                                                        completion:nil];
++            complete(YES);
++            return;
++        }
++        
++        [strongSelf recoverTransition:transition
++                                   to:controller
++                            direction:direction
++                             complete:complete
++                          isCompleted:isCompleted
++                                check:check + 1
++                           lastOffset:offset];
++    });
+ }
+ 
+ - (UIViewController *)currentlyDisplayed {
+@@ -257,6 +353,8 @@
+     _destinationIndex = index;
+     
+     if (numberOfPages == 0 || index < 0 || index > numberOfPages - 1) {
++        // Nothing will run the completion that turns touch back on.
++        [self enableSwipe];
+         return;
+     }
+     

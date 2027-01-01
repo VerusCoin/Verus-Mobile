@@ -214,6 +214,11 @@ export const SendModalInnerAreaRender = function () {
       tabBarPosition="bottom"
       screenOptions={{
         swipeEnabled: false,
+        // The slide between steps relies on patches/react-native-pager-view.
+        // This modal changes height as it changes step. Without the patch, the
+        // iOS pager loses the end of a slide that is resized and leaves the
+        // next step visible with dead buttons. If that patch is ever dropped,
+        // set `animationEnabled: false` here: unanimated changes are immune.
         tabBarPressColor: "transparent",
         tabBarPressOpacity: 1,
         tabBarLabelStyle: {
