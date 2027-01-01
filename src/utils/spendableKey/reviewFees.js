@@ -1,5 +1,5 @@
-import {Alert} from 'react-native';
 import BigNumber from 'bignumber.js';
+import {createAlert, resolveAlert} from '../../actions/actions/alert/dispatchers/alert';
 import {verifyPendingIdentityFunding} from './durableBroadcast';
 
 // Display only fees already verified against the transaction being claimed.
@@ -65,17 +65,17 @@ export const confirmVerifiedClaimFees = (
     ? `\n\nNot included in this claim:\n\n${leftOnKey}\n\nThese funds are in outputs this wallet cannot spend with the claim key alone. They stay on the key.`
     : '';
 
-  return new Promise(resolve =>
-    Alert.alert(
-      title,
-      feeDescription
-        ? `${feeDescription}\n\n${description}`
-        : `Network fees will be deducted from the claim:\n\n${description}${notClaimed}\n\nContinue with this claim?`,
-      [
-        {text: 'Cancel', style: 'cancel', onPress: () => resolve(false)},
-        {text: actionLabel, onPress: () => resolve(true)},
-      ],
-      {cancelable: true, onDismiss: () => resolve(false)},
-    ),
-  );
+  // Redesign alert sheet instead of the system alert. A dismissal runs the
+  // cancel action, and any other close leaves the claim unapproved.
+  return createAlert(
+    title,
+    feeDescription
+      ? `${feeDescription}\n\n${description}`
+      : `Network fees will be deducted from the claim:\n\n${description}${notClaimed}\n\nContinue with this claim?`,
+    [
+      {text: 'Cancel', style: 'cancel', onPress: () => resolveAlert(false)},
+      {text: actionLabel, onPress: () => resolveAlert(true)},
+    ],
+    {cancelable: true},
+  ).then(result => result === true);
 };

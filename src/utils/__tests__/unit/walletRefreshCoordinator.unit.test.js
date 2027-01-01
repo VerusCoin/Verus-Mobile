@@ -142,6 +142,8 @@ describe('shared wallet refresh coordinator', () => {
     const results = await conditionallyUpdateWallets(state, dispatch, requestedUpdates());
 
     expect(results).toEqual([API_SUCCESS, API_SUCCESS]);
+    // One batch. A balance reads no mempool (PR 266 review R13), so no
+    // uncached second read follows.
     expect(mockGetEndpoint).toHaveBeenCalledTimes(1);
     expect(mockGetEndpoint).toHaveBeenCalledWith('system');
     expect(mockRequestMany).toHaveBeenCalledTimes(1);
@@ -155,7 +157,7 @@ describe('shared wallet refresh coordinator', () => {
 
     for (const channel of channels) {
       const address = channel.split('.')[1];
-      expect(state.ledger.balances[channel].NATIVE.total).toBe('2');
+      expect(state.ledger.balances[channel].NATIVE).toEqual({confirmed: '2', pending: '0', total: '2'});
       expect(state.ledger.transactions[channel].NATIVE).toMatchObject([
         {txid: `pending-${address}`, amount: '1', confirmed: false},
         {txid: `confirmed-${address}`, amount: '2', confirmed: true},
@@ -271,6 +273,7 @@ describe('shared wallet refresh coordinator', () => {
         ? {error: {message: 'Mempool unavailable'}}
         : responseFor(request)));
 
+    // The balance does not read the mempool, so it still updates.
     expect(await conditionallyUpdateWallets(state, dispatch, requestedUpdates()))
       .toEqual([API_SUCCESS, API_SUCCESS]);
     for (const channel of channels) {

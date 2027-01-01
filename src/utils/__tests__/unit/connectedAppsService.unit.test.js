@@ -18,7 +18,7 @@ jest.mock('../../auth/authBox', () => ({
 }));
 jest.mock('../../../styles', () => ({defaultRoot: {}, root: {}, fullWidth: {}}));
 jest.mock('../../../actions/actionCreators', () => ({clearSecureLoadingData: () => ({type: 'CLEAR_SECURE_LOADING'})}));
-jest.mock('../../../containers/DeepLink/LinkedAppInstances/LinkedAppInstances', () => 'ConnectedAppsManagement');
+jest.mock('../../../containers/DeepLink/ConnectedApps/ConnectedApps', () => 'ConnectedAppsManagement');
 jest.mock('../../../containers/Services/ServiceComponents/VerusIdService/VerusIdService', () => 'VerusIdService');
 jest.mock('../../../containers/Services/ServiceComponents/WyreService/WyreService', () => 'WyreService');
 jest.mock('../../../containers/Services/ServiceComponents/PbaasPreconvertService/PbaasPreconvertService', () => 'PbaasPreconvertService');

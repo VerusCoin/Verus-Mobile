@@ -1,42 +1,52 @@
-import BigNumber from 'bignumber.js';
-import {
-  getAddressBalances,
-  getAddressDeltas,
-  getAddressMempool,
-  getInfo,
-} from '../../../../../utils/api/channels/vrpc/callCreators';
-import {satsToCoins} from '../../../../../utils/math';
-import {standardizeVrpcTxObj} from '../../../../../utils/standardization/standardizeTxObj';
+import BigNumber from "bignumber.js";
+import { getAddressBalances, getAddressDeltas, getAddressMempool, getInfo } from "../../../../../utils/api/channels/vrpc/callCreators";
+import { satsToCoins } from "../../../../../utils/math";
+import { standardizeVrpcTxObj } from "../../../../../utils/standardization/standardizeTxObj";
+import {finiteBalance} from '../../../../../utils/assets/assetIdentity';
+import {noteObservedHeight} from '../../../../../utils/ledger/blockHeightPoll';
 
 export const updateVrpcBalances = async (coinObj, channelId, {vrpcRefresh} = {}) => {
-  const [, iAddress, systemId] = channelId.split('.');
-  const currencyId = coinObj.currency_id;
-  const isNative = currencyId === systemId;
+  const [, iAddress, systemId] = channelId.split('.')
 
+  const currencyId = coinObj.currency_id
+
+  // The balance is the confirmed chain balance, as upstream reads it: one
+  // getaddressbalance and no mempool read (owner, 2026-11-19, PR 266 review
+  // R13). Unconfirmed transactions show only as "Pending" history rows.
   const res = await (vrpcRefresh
     ? vrpcRefresh.getBalance(channelId)
     : getAddressBalances(systemId, [iAddress]));
-
   if (res.error) throw new Error(res.error.message);
 
-  let totalBalance = '0';
-
-  if (isNative) {
-    totalBalance = satsToCoins(BigNumber(res.result.balance)).toString();
-  } else if (res.result.currencybalance && res.result.currencybalance[currencyId]) {
-    totalBalance = BigNumber(res.result.currencybalance[currencyId]).toString();
+  // A missing/malformed response is unavailable, not an empty wallet. Retain
+  // the complete map for discovery on this exact address/system channel.
+  const nativeBalance = finiteBalance(res.result?.balance);
+  const currencyBalances = res.result?.currencybalance || {};
+  if (nativeBalance == null || typeof currencyBalances !== 'object' ||
+      Array.isArray(currencyBalances)) {
+    throw new Error('Balance response unavailable');
   }
+  const currencies = {};
+  for (const [id, value] of Object.entries(currencyBalances)) {
+    const balance = finiteBalance(value);
+    if (balance == null) throw new Error('Currency balance unavailable');
+    currencies[id] = balance.toString();
+  }
+  currencies[systemId] = satsToCoins(nativeBalance).toString();
+
+  const balance = currencies[currencyId] || '0';
 
   return {
     chainTicker: coinObj.id,
     channel: channelId,
+    assetDiscovery: {systemId, address: iAddress, testnet: Boolean(coinObj.testnet), currencies},
     body: {
-      confirmed: totalBalance,
+      confirmed: balance,
       pending: '0',
-      total: totalBalance,
+      total: balance,
     },
   };
-};
+}
 
 export const updateVrpcTransactions = async (coinObj, channelId, {vrpcRefresh} = {}) => {
   const [, iAddress, systemId] = channelId.split('.');
@@ -59,6 +69,9 @@ export const updateVrpcTransactions = async (coinObj, channelId, {vrpcRefresh} =
 
   if (deltasRes.error) throw new Error(deltasRes.error.message);
 
+  // The coin screen's block height poll compares new heights with this one.
+  noteObservedHeight(channelId, Number(infoRes?.result?.longestchain));
+
   let txs = deltasRes.result;
 
   try {
@@ -72,44 +85,36 @@ export const updateVrpcTransactions = async (coinObj, channelId, {vrpcRefresh} =
     console.error(error);
   }
 
-  const groupedDeltas = new Map();
+  const grouped = new Map();
+  const confirmedTxids = new Set(txs.filter(tx => !tx.mempool).map(tx => tx.txid));
 
-  // Mempool rows are ordered by timestamp, so transactions received in the same
-  // second can be interleaved in a multi-address result. Net all rows of a
-  // transaction together while preserving first-seen order and last-row details.
-  // Keep pending and confirmed snapshots separate if a transaction appears in both.
+  // Group by identity, not index order. Keep spend metadata even when the
+  // last delta is change. Prefer confirmed data if the two RPC snapshots overlap.
   for (const delta of txs) {
-    let deltaValue = BigNumber(0);
-    const {currencyvalues, satoshis, txid, mempool} = delta;
+    if (delta.mempool && confirmedTxids.has(delta.txid)) continue;
 
-    if (isNative) {
-      deltaValue = satsToCoins(BigNumber(satoshis));
-    } else if (currencyvalues && currencyvalues[currencyId]) {
-      deltaValue = BigNumber(currencyvalues[currencyId]);
-    }
-
-    const key = `${txid}:${Boolean(mempool)}`;
-    const previous = groupedDeltas.get(key);
-
-    groupedDeltas.set(key, {
-      delta,
-      amount: previous ? previous.amount.plus(deltaValue) : deltaValue,
+    const previous = grouped.get(delta.txid);
+    const value = isNative
+      ? satsToCoins(BigNumber(delta.satoshis))
+      : BigNumber(delta.currencyvalues?.[currencyId] || 0);
+    grouped.set(delta.txid, {
+      ...delta,
+      sent: delta.sent || previous?.sent,
+      timestamp: previous?.timestamp ?? delta.timestamp,
+      amount: BigNumber(previous?.amount || 0).plus(value).toString(),
     });
   }
 
-  const formattedDeltas = [];
-
-  for (const {delta, amount} of groupedDeltas.values()) {
-    if (!amount.isEqualTo(0)) {
-      formattedDeltas.push(
-        standardizeVrpcTxObj(
-          {...delta, amount: amount.toString()},
-          coinObj,
-          infoRes.result ? infoRes.result.longestchain : null,
-        ),
-      );
-    }
-  }
+  const formattedDeltas = [...grouped.values()]
+    .filter(tx => !BigNumber(tx.amount).isZero())
+    .map(tx =>
+      standardizeVrpcTxObj(
+        tx,
+        coinObj,
+        infoRes.result ? infoRes.result.longestchain : null,
+        systemId,
+      ),
+    );
 
   return {
     chainTicker: coinObj.id,

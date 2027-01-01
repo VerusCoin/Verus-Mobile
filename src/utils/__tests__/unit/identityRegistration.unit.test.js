@@ -281,7 +281,10 @@ test('a first payment writes its refreshed plan and signed receipt once before i
   const review = await build();
   mockEvents = [];
   await approveCommitment(review.jobId, review.approvalToken, createRegistrationContext());
-  expect(mockEvents).toEqual(['saved:commitment_signed', 'broadcast:commitment', 'saved:commitment_broadcast']);
+  // The second save keeps the durable first broadcast time before the network call.
+  expect(mockEvents).toEqual([
+    'saved:commitment_signed', 'saved:commitment_signed', 'broadcast:commitment', 'saved:commitment_broadcast',
+  ]);
   expect(mockValidate).toHaveBeenCalledTimes(1);
   expect(mockValidate).toHaveBeenCalledWith(mockJobs[review.jobId].commitment.prepared, 'commit-signed', mockAddress);
   expect(mockRaw).not.toHaveBeenCalled();
@@ -592,7 +595,7 @@ test.each(['first submission', 'retry'])('registration %s batches the tip block 
   expect(mockRequestMany).toHaveBeenCalledTimes(1);
   const requests = mockRequestMany.mock.calls[0][0];
   expect(requests.map(request => request.cmd)).toEqual(['getblock', ...inputs.map(() => 'gettxout')]);
-  expect(requests[0].getParams()).toEqual(['100', 1]);
+  expect(requests[0].getParams()).toEqual(['100', true]);
   expect(requests.slice(1).map(request => request.getParams()))
     .toEqual(inputs.map(input => [input.txid, input.vout, true]));
   expect(mockGetTxOut).toHaveBeenCalledTimes(expectedChecks);
@@ -1388,6 +1391,8 @@ test('a paid commitment requires the matching loss-warning classification before
   expect(mockJobs).toEqual({});
 });
 
+// A stale confirmation (the kind the user saw) is still refused. The redesign's
+// review fields for the delete warning are checked with it.
 test('a signed registration can be deleted once its own warning is accepted', async () => {
   const context = createRegistrationContext();
   let review = await build();
@@ -1395,9 +1400,13 @@ test('a signed registration can be deleted once its own warning is accepted', as
   confirm(mockCommitTxid);
   review = await prepareRegistration({jobId: review.jobId}, context);
   expect(review.deletionKind).toBe('commitment');
+  expect(review.registrationCanStillConfirm).toBe(false);
   review = await approveRegistration(review.jobId, review.approvalToken, context);
   expect(review.status).toBe('registration_broadcast');
   expect(review.deletionKind).toBe('registration');
+  expect(review.registrationCanStillConfirm).toBe(true);
+  expect(review.registrationExpiryHeight).toBe(mockJobs[review.jobId].registration.prepared.snapshot.expiryHeight);
+  expect(review.registrationExpiryHeight).toBeGreaterThan(0);
   jest.clearAllMocks();
 
   await expect(deleteRegistration(review.jobId, 'commitment', context)).rejects.toMatchObject({code: 'REGISTRATION_CHANGED'});

@@ -1002,11 +1002,15 @@ export default function AppAuthorizationRequestInfo({route, navigation}) {
   const leaveGift = () => restartSelection(false);
   const setUpKeys = () => {
     dispatch(setConfigSection('settings-profile'));
+    // Redesign route to Profile settings: Home tabs > Settings > Profile.
     navigation.navigate('SignedInStack', {
-      screen: 'MainStack',
+      screen: 'Home',
       params: {
-        screen: 'SettingsMenus',
-        params: {authorizationJobId: jobId},
+        screen: 'SettingsHome',
+        params: {
+          screen: 'ProfileSettings',
+          params: {authorizationJobId: jobId},
+        },
       },
     });
   };

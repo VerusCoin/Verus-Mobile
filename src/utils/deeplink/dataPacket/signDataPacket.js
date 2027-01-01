@@ -36,18 +36,24 @@ export const signDataPacketObject = async ({
   signableObject,
   request,
   context,
+  // Redesign review guard and account scope. They only refuse a stale review.
+  assertReviewCurrent = () => {},
+  sessionScope,
 }) => {
+  assertReviewCurrent();
   const signableBuffer = getSignableObjectBuffer(signableObject);
   const signatureHash = sha256(signableBuffer);
   const scoped = request?.hasAppOrDelegatorID();
-  const privKey = scoped ? null : await requestPrivKey(coinObj.id, VRPC, context);
+  const privKey = scoped ? null : await requestPrivKey(coinObj.id, VRPC, context || {sessionScope});
   context?.assertActive?.();
+  assertReviewCurrent();
 
   VrpcProvider.initEndpoint(coinObj.system_id, coinObj.vrpc_endpoints[0]);
 
   const verusIdInterface = VrpcProvider.getVerusIdInterface(coinObj.system_id);
   const height = await verusIdInterface.getCurrentHeight();
   context?.assertActive?.();
+  assertReviewCurrent();
 
   const verifiableSignature = new VerifiableSignatureData({
     version: VerifiableSignatureData.TYPE_VERUSID_DEFAULT,
@@ -64,6 +70,7 @@ export const signDataPacketObject = async ({
       identityID: identityAddress, systemID: coinObj.system_id,
     }, context, key => signature.signHashOffline(digest, key));
     context?.assertActive?.();
+    assertReviewCurrent();
     const bytes = Buffer.alloc(IDENTITY_SIGNATURE_HEADER_BYTES + IDENTITY_COMPACT_SIGNATURE_BYTES * signature.signatures.length);
     signature.toBuffer(bytes);
     verifiableSignature.signatureAsVch = bytes;
@@ -72,6 +79,7 @@ export const signDataPacketObject = async ({
       identityAddress, digest, privKey, undefined, height, coinObj.system_id,
     );
     context?.assertActive?.();
+    assertReviewCurrent();
     verifiableSignature.signatureAsVch = Buffer.from(signature, 'base64');
   }
 
@@ -84,6 +92,8 @@ export const buildDataPacketResponse = async ({
   dataPacketDetail,
   request,
   context,
+  assertReviewCurrent = () => {},
+  sessionScope,
 }) => {
   const values = [];
 
@@ -94,6 +104,8 @@ export const buildDataPacketResponse = async ({
       signableObject,
       request,
       context: context && {...context, executionStep: `data-packet:${context.detailIndex ?? dataPacketDetail.requestID?.toIAddress() ?? ''}:${values.length}`},
+      assertReviewCurrent,
+      sessionScope,
     });
 
     values.push({ [SignatureDataKey.vdxfid]: signatureData });
@@ -106,6 +118,8 @@ export const buildDataPacketResponse = async ({
       signableObject: statement,
       request,
       context: context && {...context, executionStep: `data-packet:${context.detailIndex ?? dataPacketDetail.requestID?.toIAddress() ?? ''}:${values.length}`},
+      assertReviewCurrent,
+      sessionScope,
     });
 
     values.push({ [SignatureDataKey.vdxfid]: signatureData });

@@ -13,6 +13,20 @@ export const registrationCommitmentFee = job => {
   return typeof amount === 'string' && /^\d+$/.test(amount) ? amount : undefined;
 };
 
+// True while the current signed second payment can still confirm on chain.
+// An expired reveal cannot confirm: the engine replaces it only after its
+// expiry height. Archived reveals in previousRegistrations all expired.
+export const registrationCanStillConfirm = job => {
+  if (!job || ['registered', 'complete', 'registration_expired'].includes(job.status)) return false;
+  return registrationDeliveryStates.has(job.status) || hasSignedReceipt(job.registration);
+};
+
+// The last block in which the current signed second payment can confirm.
+export const registrationExpiryHeight = job => {
+  const height = job?.registration?.prepared?.snapshot?.expiryHeight;
+  return registrationCanStillConfirm(job) && Number.isSafeInteger(height) && height > 0 ? height : undefined;
+};
+
 // What deleting a record gives up, from least to most. A finished registration
 // and an unpaid draft lose nothing of value.
 const deletionLoss = {draft: 0, completed: 0, commitment: 1, registration: 2};

@@ -1,8 +1,10 @@
 import {
   confirmableDeletionKind,
+  registrationCanStillConfirm,
   registrationCommitmentFee,
   registrationDeletionCovers,
   registrationDeletionKind,
+  registrationExpiryHeight,
 } from '../../identityRegistration/deletion';
 
 const commitment = {signedHex: 'signed-commitment', txid: 'commitment-txid'};
@@ -102,5 +104,32 @@ describe('registration deletion confirmation', () => {
     }
     // The strongest warning covers every classification a record can have.
     for (const kind of kinds) expect(registrationDeletionCovers('registration', kind)).toBe(true);
+  });
+});
+
+// Redesign (PR 266 review R7 option 2): the delete warning says whether a
+// signed second payment can still confirm, and until which block.
+describe('registration deletion warning facts', () => {
+  it.each([
+    ['registration_signed', true],
+    ['registration_broadcast', true],
+    ['registration_broadcast_unknown', true],
+    ['registration_expired', false],
+  ])('tells whether a signed registration in state %s can still confirm', (status, canConfirm) => {
+    const job = {status, commitment, registration: {...registration, prepared: {snapshot: {expiryHeight: 1284536}}}};
+    expect(registrationCanStillConfirm(job)).toBe(canConfirm);
+    expect(registrationExpiryHeight(job)).toBe(canConfirm ? 1284536 : undefined);
+  });
+
+  it('treats archived reveals as expired and an unexplained reveal as able to confirm', () => {
+    expect(registrationCanStillConfirm({status: 'registration_prepared', commitment,
+      registration: {prepared: {}}, previousRegistrations: [registration]})).toBe(false);
+    const unexplained = {status: 'registration_prepared', commitment, registration: {txid: 'possibly-sent'}};
+    expect(registrationCanStillConfirm(unexplained)).toBe(true);
+    expect(registrationExpiryHeight(unexplained)).toBeUndefined();
+  });
+
+  it.each(['registered', 'complete'])('never says a %s registration can still confirm', status => {
+    expect(registrationCanStillConfirm({status, commitment, registration})).toBe(false);
   });
 });

@@ -351,6 +351,7 @@ describe('gift card helpers', () => {
     expect(removedClaimed.cards[newCard.id]).toEqual({
       ...newCard,
       sharedAt: null,
+      shareAttempt: null,
     });
     expect(Object.values(upserted.cards)).toHaveLength(1);
     expect(upserted.cards[newCard.id].label).toBe('Same Label');
@@ -479,6 +480,7 @@ describe('gift card helpers', () => {
       id: 'card-id',
       label: 'Gift',
       sharedAt: null,
+      shareAttempt: null,
       updatedAt: 1,
       status: {state: 'new'},
       fundingHistory: [],
@@ -513,6 +515,7 @@ describe('gift card helpers', () => {
       id: 'card-id',
       label: 'Gift',
       sharedAt: null,
+      shareAttempt: null,
       updatedAt: 1,
       status: {state: 'new', hasClaims: false, systems: []},
       fundingHistory: [],
@@ -548,6 +551,7 @@ describe('gift card helpers', () => {
     const card = {
       id: 'card-id',
       sharedAt: null,
+      shareAttempt: null,
       status: {state: 'funded', hasClaims: true, systems: []},
       fundingHistory: [],
     };

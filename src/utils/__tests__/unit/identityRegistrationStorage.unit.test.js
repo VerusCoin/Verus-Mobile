@@ -2,11 +2,17 @@ let mockStoredData;
 let mockState;
 const mockDispatch = jest.fn();
 const mockReconcile = jest.fn();
+const mockEstimate = jest.fn();
+const mockCheckFunds = jest.fn();
+let mockChainHeight = 100;
+const mockGetInfo = jest.fn(async () => ({result: {longestchain: mockChainHeight}}));
 
 jest.mock('../../../store', () => ({
   __esModule: true,
   default: {dispatch: mockDispatch, getState: () => mockState},
 }));
+// Redesign shows the lite-mode init error with createAlert (a store subscriber), not Alert.alert.
+jest.mock('../../../actions/actions/alert/dispatchers/alert', () => ({createAlert: jest.fn()}));
 jest.mock('../../asyncStore/serviceStoredDataStorage', () => ({
   loadServiceStoredData: jest.fn(async () => ({
     [mockState.authentication.activeAccount.accountHash]: {...mockStoredData},
@@ -41,7 +47,12 @@ jest.mock('../../api/channels/verusid/callCreators', () => ({getIdentity: jest.f
 jest.mock('../../api/channels/vrpc/requests/verifyIdProvisioningResponse', () => ({verifyIdProvisioningResponse: jest.fn()}));
 jest.mock('../../CoinData/CoinsList', () => ({coinsList: {}}));
 jest.mock('../../keys', () => ({deriveKeyPair: jest.fn()}));
-jest.mock('../../identityRegistration/registration', () => ({reconcileRegistration: mockReconcile}));
+jest.mock('../../identityRegistration/registration', () => ({
+  reconcileRegistration: mockReconcile,
+  getRegistrationEstimate: mockEstimate,
+}));
+jest.mock('../../identityRegistration/funding', () => ({checkRegistrationFunds: mockCheckFunds}));
+jest.mock('../../api/channels/vrpc/requests/getInfo', () => ({getInfo: mockGetInfo}));
 jest.mock('../../identityRegistration/storage', () => {
   const codec = jest.requireActual('../../identityRegistration/storage');
   return {...codec, decodeRegistrationJob: jest.fn(codec.decodeRegistrationJob)};
@@ -796,6 +807,35 @@ describe('durable identity registration storage', () => {
     expect(data().registration_jobs).toBeUndefined();
   });
 
+  // PR 266 review F14: a registration that waits for funds during 5 minutes
+  // with one new block. Before: 5 funds checks (quote + fresh balance). After:
+  // 2 (the first refresh and the one after the block), and 1 getinfo each.
+  it('checks the funds of a waiting registration only after a new block', async () => {
+    mockState.coins = {activeCoinsForUser: []};
+    await saveRegistrationJob({...job(), status: 'commitment_confirmed'}, context());
+    mockReconcile.mockResolvedValue({status: 'commitment_confirmed'});
+    mockEstimate.mockResolvedValue({quote: {}});
+    mockCheckFunds.mockResolvedValue({status: 'short'});
+    mockChainHeight = 100;
+    const start = Date.now();
+    const now = jest.spyOn(Date, 'now');
+    try {
+      for (let minute = 0; minute < 5; minute++) {
+        now.mockReturnValue(start + minute * 61000);
+        if (minute === 3) mockChainHeight = 101;
+        await refreshRegistrationJobs(context());
+      }
+    } finally {
+      now.mockRestore();
+    }
+
+    expect(mockReconcile).toHaveBeenCalledTimes(5);
+    expect(mockEstimate).toHaveBeenCalledTimes(2);
+    expect(mockCheckFunds).toHaveBeenCalledTimes(2);
+    expect(mockGetInfo).toHaveBeenCalledTimes(5);
+    expect(storedJob('job-a').registrationProblem).toBe('insufficient_funds');
+  });
+
   it('clears reconciliation backoff with the registration collection', async () => {
     await saveRegistrationJob(job(), context());
     await refreshRegistrationJobs(context());
@@ -1070,7 +1110,7 @@ describe('durable identity registration storage', () => {
     expect(mockReconcile).toHaveBeenCalledWith('job-a', {...context(), registrationBackground: true});
     const notices = registrationNotifications(lastSummary().payload.registrationJobs, 'account-a');
     expect(notices).toHaveLength(1);
-    expect(notices[0].statusText).toBe('Registration awaiting confirmation');
+    expect(notices[0].statusText).toBe('Confirming registration');
   });
 
   it('keeps registered identities pending explicit linking and rechecks their confirmation', async () => {
@@ -1100,15 +1140,15 @@ describe('durable identity registration storage', () => {
     let notices = registrationNotifications(lastSummary().payload.registrationJobs, 'account-a');
     expect(notices).toHaveLength(1);
     expect(notices[0].persistent).toBe(true);
-    expect(notices[0].statusText).toBe('Name commitment awaiting confirmation');
+    expect(notices[0].statusText).toBe('Confirming commitment');
     await updateRegistrationJob('job-a', {status: 'commitment_confirmed'}, context());
     notices = registrationNotifications(lastSummary().payload.registrationJobs, 'account-a');
-    expect(notices[0].body).toBe('Continue registration');
+    expect(notices[0].body).toBe('Continue');
     const navigate = jest.fn();
     notices[0].onAction({navigation: {navigate}});
-    expect(navigate).toHaveBeenCalledWith('ServicesHome', {
+    expect(navigate).toHaveBeenCalledWith('IdentityTab', {
       screen: 'IdentityRegistration',
-      params: {screen: 'IdentityRegistrationProgress', params: {jobId: 'job-a'}},
+      params: {originTab: 'WalletHome', screen: 'IdentityRegistrationProgress', params: {jobId: 'job-a'}},
     });
     expect(registrationNotifications(lastSummary().payload.registrationJobs, 'account-b')).toEqual([]);
     await updateRegistrationJob('job-a', {status: 'complete', linked: true}, context());
