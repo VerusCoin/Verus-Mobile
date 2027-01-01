@@ -328,7 +328,7 @@ const DeepLink = (props) => {
         await validateExpiry()
         showScreen(operation, VERUSPAY_INVOICE_INFO, {
           detailsBufferString: invoice.details.toBuffer().toString('hex'),
-          invoiceVersion: invoice.version.toString(),
+          invoiceVersion: invoice.getVersionNoFlags().toString(),
           isSigned: true,
           sigtime,
           signerFqn: convertFqnToDisplayFormat(signedBy.result.fullyqualifiedname),
