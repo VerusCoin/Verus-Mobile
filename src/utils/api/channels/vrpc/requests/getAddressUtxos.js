@@ -1,7 +1,7 @@
 import { unpackOutput } from "@bitgo/utxo-lib/dist/src/smart_transactions";
 import BigNumber from "bignumber.js";
 import { crypto as bcrypto, networks, OptCCParams, script, Transaction } from "@bitgo/utxo-lib";
-import { GetRawTransactionRequest, toBase58Check } from "verus-typescript-primitives";
+import { GetAddressMempoolRequest, GetRawTransactionRequest, toBase58Check } from "verus-typescript-primitives";
 import { identityOutputAmounts, decodeVerifiedTransaction } from "../../../../identityManagement/identityFunds";
 import { satsToCoins } from "../../../../math";
 import VrpcProvider from "../../../../vrpc/vrpcInterface"
@@ -49,20 +49,22 @@ export const getUsedUtxos = (txHex, candidates) => {
   });
 };
 
+// Group transactions into one RPC batch, fetching each only once per session.
+const getFundingParents = (systemId, parentIds) => getVerifiedParents(
+  systemId,
+  parentIds,
+  async txids => {
+    const responses = await VrpcProvider.getEndpoint(systemId).requestMany(
+      txids.map(txid => new GetRawTransactionRequest(systemId, txid, 0)),
+    );
+
+    return txids.map((txid, i) => decodeVerifiedTransaction(txid, responses[i]));
+  },
+);
+
 /** Read the real script and native amount for each selected outpoint. */
 export const getFundingPrevouts = async (systemId, candidates) => {
-  // Group selected outpoints into one RPC batch, fetching each parent only once per session.
-  const parents = await getVerifiedParents(
-    systemId,
-    candidates.map(input => input.txid),
-    async txids => {
-      const responses = await VrpcProvider.getEndpoint(systemId).requestMany(
-        txids.map(txid => new GetRawTransactionRequest(systemId, txid, 0)),
-      );
-
-      return txids.map((txid, i) => decodeVerifiedTransaction(txid, responses[i]));
-    },
-  );
+  const parents = await getFundingParents(systemId, candidates.map(input => input.txid));
   const outpoints = new Set();
 
   return candidates.map(candidate => {
@@ -174,4 +176,69 @@ export const isSupportedFundingUtxo = (systemId, candidate, source) => {
   } catch (_) {
     return false;
   }
+};
+
+const previousTxid = input => Buffer.from(input.hash).reverse().toString('hex');
+
+/**
+ * Unspent outputs that `source` pays itself in unconfirmed transactions, so
+ * that a payment can follow another without waiting for a block. A pending
+ * transaction is used only when each of its inputs spends an output that
+ * `source` alone controls, and that output is confirmed or was paid by a
+ * pending transaction used in turn. Anyone else who funded a pending
+ * transaction, even further back, could still double spend it.
+ */
+export const getPendingChangeUtxos = async (systemId, source) => {
+  // A cached mempool could still list change that the last payment spent.
+  const [response] = await VrpcProvider.getEndpoint(systemId).requestMany(
+    [new GetAddressMempoolRequest(systemId, {addresses: [source], friendlynames: false, verbosity: 1})],
+    {cacheMethods: []},
+  );
+  if (response.error) throw new Error(response.error.message);
+
+  // The index only names the pending transactions. What they spend and pay is
+  // read from the transactions themselves, which are checked against their ids.
+  const pending = await getFundingParents(systemId, response.result.map(delta => delta.txid));
+  if (pending.size === 0) return [];
+
+  const pendingInputs = [...pending.values()].flatMap(tx => tx.ins);
+  const previous = await getFundingParents(systemId, pendingInputs.map(previousTxid));
+  const spent = new Set(pendingInputs.map(input => `${previousTxid(input)}:${input.index}`));
+
+  const ownOutput = (tx, outputIndex) => {
+    const output = tx?.outs[outputIndex];
+
+    return output != null && isSupportedFundingUtxo(
+      systemId,
+      {script: output.script.toString('hex'), satoshis: output.value},
+      source,
+    );
+  };
+  const qualified = new Map();
+  const qualifies = txid => {
+    if (!qualified.has(txid)) {
+      // Marked first, so that no chain of inputs is followed twice.
+      qualified.set(txid, false);
+      const tx = pending.get(txid);
+
+      // The transaction library cannot decode shielded parts, so their funding is not checked.
+      qualified.set(txid, tx instanceof Transaction && tx.ins.every(input => {
+        const parentId = previousTxid(input);
+        return ownOutput(previous.get(parentId), input.index) &&
+          (!pending.has(parentId) || qualifies(parentId));
+      }));
+    }
+
+    return qualified.get(txid);
+  };
+
+  return [...pending.keys()].filter(qualifies).flatMap(txid => {
+    const tx = pending.get(txid);
+
+    return tx.outs.flatMap((output, outputIndex) => (
+      !spent.has(`${txid}:${outputIndex}`) && ownOutput(tx, outputIndex)
+        ? [{txid, outputIndex, script: output.script.toString('hex'), satoshis: output.value}]
+        : []
+    ));
+  });
 };
