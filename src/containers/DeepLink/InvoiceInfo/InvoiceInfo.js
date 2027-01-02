@@ -58,6 +58,9 @@ const InvoiceInfo = props => {
     invoiceVersion,
     sigtime, 
     cancel, 
+    skip,
+    invoiceNumber,
+    invoiceCount,
     signerFqn, 
     signerSystemID,
     signerIdentityID,
@@ -320,6 +323,7 @@ const InvoiceInfo = props => {
   const heroAmount = isAnyAmount ? "Any Amount" : amountDisplay;
   const heroCurrency = fullyqualifiedname;
   const isBurnChangePrice = details.isBurnChangePrice();
+  const hasMultipleInvoices = invoiceCount > 1;
 
   const destinationLabel = isBurnChangePrice && details.acceptsAnyDestination()
     ? 'Your own address'
@@ -434,6 +438,11 @@ const InvoiceInfo = props => {
           <Text style={styles.mainTitle}>
             {isBurnChangePrice ? 'VerusPay burn request' : 'VerusPay invoice'}
           </Text>
+          {hasMultipleInvoices ? (
+            <Text style={styles.subtitle}>
+              {`Payment ${invoiceNumber} of ${invoiceCount}`}
+            </Text>
+          ) : null}
         </View>
 
         {isSigned ? (
@@ -562,7 +571,7 @@ const InvoiceInfo = props => {
         <View style={styles.ctaCol}>
           <Button
             mode="contained"
-            onPress={() => cancel()}
+            onPress={() => hasMultipleInvoices ? skip() : cancel()}
             style={styles.secondaryCta}
             contentStyle={styles.secondaryCtaContent}
             uppercase={false}
@@ -570,12 +579,12 @@ const InvoiceInfo = props => {
             textColor={Colors.primaryColor}
             labelStyle={styles.secondaryCtaLabel}
           >
-            Cancel
+            {hasMultipleInvoices ? 'Skip' : 'Cancel'}
           </Button>
         </View>
         <View style={styles.ctaCol}>
           <GradientButton onPress={() => handleContinue()} style={styles.primaryCta}>
-            {isBurnChangePrice ? 'Review burn' : 'Continue'}
+            {isBurnChangePrice ? 'Review burn' : hasMultipleInvoices ? 'Approve' : 'Continue'}
           </GradientButton>
         </View>
       </View>

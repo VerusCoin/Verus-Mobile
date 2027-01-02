@@ -30,6 +30,8 @@ import { getSignedRequestDisplayProps } from './requestDisplayUtils';
  *   }
  *   coinObj: any;
  *   chainInfo: any;
+ *   invoiceNumber: number;
+ *   invoiceCount: number;
  *  }
  *  response: GenericResponse;
  *  handledIndices: Array<number>;
@@ -50,9 +52,13 @@ export const handleVerusPayInvoiceDetailsVDXFObject = async (request, response, 
     getDisplayDataFromVerusPayInvoiceDetails(details.data),
     request.isSigned() ? getSignedRequestDisplayProps(request) : null,
   ]);
-  const displayProps = signer
-    ? {...invoice, ...signer, isSigned: true}
-    : invoice;
+  const isInvoice = detail => detail instanceof VerusPayInvoiceDetailsOrdinalVDXFObject;
+  const displayProps = {
+    ...invoice,
+    ...(signer ? {...signer, isSigned: true} : {}),
+    invoiceNumber: request.details.slice(0, invoiceIndex + 1).filter(isInvoice).length,
+    invoiceCount: request.details.filter(isInvoice).length,
+  };
 
   return {
     displayProps,

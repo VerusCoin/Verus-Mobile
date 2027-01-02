@@ -110,6 +110,11 @@ const GenericRequestSession = props => {
   const [processedDetailIndices, setProcessedDetailIndices] = useState([]);
 
   /**
+   * @type {[Array<number>, (Array<number>) => {}]}
+   */
+  const [skippedDetailIndices, setSkippedDetailIndices] = useState([]);
+
+  /**
    * @type {Map<string, (GenericRequest, GenericResponse, number) => Promise<{
    *  displayProps?: { [key: string]: any };
    *  response: GenericResponse;
@@ -247,6 +252,24 @@ const GenericRequestSession = props => {
     setDetailsProcessed(newDetailsProcessed);
   }
 
+  /**
+   * Function passed to GUI elements that allows them to skip the current
+   * detail and continue with the rest of the request
+   */
+  const skip = async () => {
+    if (!isActive() || processedDetailIndices.includes(detailIndex)) return;
+    const newSkippedIndices = [...skippedDetailIndices, detailIndex];
+
+    // Nothing was approved, so there is no success or response to report.
+    if (newSkippedIndices.length === request.details.length) {
+      cancel();
+      return;
+    }
+
+    setSkippedDetailIndices(newSkippedIndices);
+    await next(response, [detailIndex]);
+  }
+
   const getVerusId = useCallback(async (systemId, iAddrOrName) => {
     const identity = await getIdentity(systemId, iAddrOrName);
 
@@ -354,6 +377,7 @@ const GenericRequestSession = props => {
       <InvoiceInfo
         {...displayProps}
         cancel={cancel}
+        skip={skip}
         setLoading={props.setLoading}
         navigation={props.navigation}
         next={next}

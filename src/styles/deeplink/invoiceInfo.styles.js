@@ -29,6 +29,11 @@ export default StyleSheet.create({
     color: '#1A1A1A',
     marginBottom: 4,
   },
+  subtitle: {
+    fontSize: 14,
+    color: '#666',
+    lineHeight: 20,
+  },
   requesterCard: {
     backgroundColor: '#FFFFFF',
     borderRadius: 16,
